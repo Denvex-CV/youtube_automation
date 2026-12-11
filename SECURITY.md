@@ -13,7 +13,7 @@ There is currently no formal versioned release or long-term support (LTS) policy
 Please **do not** report security vulnerabilities through public GitHub issues, pull requests, or discussions.
 
 - **Preferred:** Use GitHub's **Private Vulnerability Reporting** ("Security" tab → "Report a vulnerability" on `https://github.com/Denvex-CV/youtube_automation`), if enabled on the repository.
-- **Alternative:** If private vulnerability reporting is not enabled, open a minimal public issue asking the maintainer (`Denvex-CV`) for a private contact channel without including any exploit details, payloads, tokens, or reproduction steps.
+- **If Private Reporting Is Unavailable:** Reach out to the maintainer (`Denvex-CV`) privately through GitHub without posting exploit details, payloads, tokens, or reproduction steps in any public issue or comment.
 
 ## What to Include
 
@@ -37,8 +37,7 @@ Areas of particular sensitivity in this codebase include:
 
 - **Telegram Credentials & Authorization:** `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and chat ID verification in `app/telegram/`.
 - **YouTube OAuth Credentials:** `YT_CLIENT_ID`, `YT_CLIENT_SECRET`, and `data/youtube-token.json` refresh tokens.
-- **Optional Third-Party Keys:** `ELEVENLABS_API_KEY` (if configured).
-- **Local Filesystem & Paths:** `RAW_DIR`, `SCHEDULED_DIR`, `DENIED_DIR`, `THUMB_DIR`, and path-traversal guards in `app/scanner/validator.py` and `app/storage/file_manager.py`.
+- **Local Filesystem & Paths:** `RAW_DIR`, `SCHEDULED_DIR`, `DENIED_DIR`, `THUMB_DIR`, `VIDEO_USE_DIR`, and path-traversal guards in `app/scanner/validator.py` and `app/storage/file_manager.py`.
 - **SQLite Database & Metadata:** `data/automation.db` and handling of untrusted filenames, transcripts, and metadata JSON.
 - **External Network Requests:** Communication with Telegram Bot API, Google OAuth, and YouTube Data API v3.
 

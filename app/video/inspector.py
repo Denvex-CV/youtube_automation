@@ -57,22 +57,6 @@ def inspect_video(video_path: Path, probe: dict[str, Any], cfg: AppConfig, work_
         if r.returncode == 0 and out_f.exists():
             frame_paths.append(str(out_f))
 
-    transcript_text = ""
-    transcription_status = "unavailable (ELEVENLABS_API_KEY not configured)"
-    transcribe_script = cfg.video_use_dir / "helpers" / "transcribe.py"
-    if cfg.elevenlabs_api_key and transcribe_script.exists() and probe.get("has_audio"):
-        tr = subprocess.run(
-            [sys.executable, str(transcribe_script), str(video_path)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if tr.returncode == 0:
-            transcript_text = tr.stdout.strip()
-            transcription_status = "completed"
-        else:
-            transcription_status = f"failed: {tr.stderr.strip()[:120]}"
-
     return {
         "video_type": cls.video_type,
         "classification_confidence": cls.confidence,
@@ -81,7 +65,7 @@ def inspect_video(video_path: Path, probe: dict[str, Any], cfg: AppConfig, work_
         "filmstrip_path": str(filmstrip_path) if filmstrip_path.exists() else None,
         "candidate_frames": frame_paths,
         "used_video_use": used_video_use,
-        "transcription_status": transcription_status,
-        "transcript": transcript_text,
-        "analysis_complete": bool(used_video_use and transcription_status == "completed"),
+        "transcription_status": "not_implemented",
+        "transcript": "",
+        "analysis_complete": bool(filmstrip_path.exists() and len(frame_paths) > 0),
     }

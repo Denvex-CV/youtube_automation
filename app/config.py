@@ -32,7 +32,6 @@ class AppConfig:
     timezone: str
     post_time: str
     stability_seconds: float
-    elevenlabs_api_key: str
     telegram_bot_token: str
     telegram_chat_id: str
     yt_client_id: str
@@ -77,17 +76,11 @@ def load_config(root_dir: Path | None = None) -> AppConfig:
         timezone=os.environ.get("TIMEZONE", "Asia/Kolkata"),
         post_time=os.environ.get("POST_TIME", "21:00"),
         stability_seconds=float(os.environ.get("STABILITY_SECONDS", "5")),
-        elevenlabs_api_key=os.environ.get("ELEVENLABS_API_KEY", ""),
         telegram_bot_token=os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         telegram_chat_id=os.environ.get("TELEGRAM_CHAT_ID", ""),
         yt_client_id=os.environ.get("YT_CLIENT_ID", ""),
         yt_client_secret=os.environ.get("YT_CLIENT_SECRET", ""),
         yt_token_file=yt_token_file,
         made_for_kids=os.environ.get("MADE_FOR_KIDS", "false").lower() == "true",
-        video_use_dir=Path(
-            os.environ.get(
-                "VIDEO_USE_DIR",
-                r"C:\Users\diyaj\.gemini\config\plugins\video-use\skills\video-use",
-            )
-        ).resolve(),
+        video_use_dir=Path(os.environ.get("VIDEO_USE_DIR") or (root / "video-use")).resolve(),
     )

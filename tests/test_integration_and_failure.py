@@ -47,13 +47,20 @@ def test_end_to_end_pipeline_with_mocked_telegram_and_recovery(tmp_path: Path, m
     raw_vid = cfg.raw_dir / "demo_short.mp4"
     make_test_video(raw_vid)
 
-    # 1. Scan & Inspect
+    # 1. Scan & Inspect (with missing VIDEO_USE_DIR -> FFmpeg fallback, no ElevenLabs)
+    assert cfg.video_use_dir == (tmp_path / "video-use").resolve()
     discovered = scan_raw_folder(cfg, repo, stability_seconds=0.1)
     assert len(discovered) == 1
     ready = process_inspections(cfg, repo, logger)
     assert len(ready) == 1
     vid = ready[0]["id"]
     assert ready[0]["video_type"] == "short"
+    import json as _json
+    insp = _json.loads(ready[0]["inspection_json"])
+    assert insp["used_video_use"] is False
+    assert insp["transcription_status"] == "not_implemented"
+    assert Path(insp["filmstrip_path"]).exists()
+    assert len(insp["candidate_frames"]) == 6
 
     # 2. Submit Metadata & Auto-Generate Thumbnail (without Telegram network)
     updated = submit_metadata_for_video(

@@ -50,7 +50,7 @@ A local Windows-based YouTube publishing pipeline with SQLite state persistence,
   - Validates video streams, dimensions, and duration via `ffprobe`.
   - Computes SHA-256 hashes to skip duplicate files.
   - Classifies videos as `short` (`<= 180s` and `height >= width`) or `long`.
-  - Generates a multi-shot filmstrip and 6 candidate frames (via `video-use` `helpers/timeline_view.py` if installed, otherwise FFmpeg). Audio transcription via `video-use` `helpers/transcribe.py` runs only if `ELEVENLABS_API_KEY` and `video-use` are present; otherwise `transcription_status` is recorded as unavailable.
+  - Generates a multi-shot filmstrip and 6 candidate frames (via `video-use` `helpers/timeline_view.py` if `VIDEO_USE_DIR` is present, otherwise FFmpeg multi-shot fallback). No audio transcription provider is implemented; `transcription_status` is recorded as `not_implemented`.
 - **Thumbnail Generation (`app/ai/thumbnail.py`):**
   - Evaluates candidate frames and filters out black or near-white frames.
   - Crops/scales to exact `1280x720` (16:9), overlays a bold headline, and saves versioned JPEGs (`<video_id>_v<N>.jpg`) to the configured thumbnails directory.
@@ -109,8 +109,7 @@ flowchart TD
   - A **Telegram Bot Token** (from `@BotFather`) and your authorized **Telegram Chat ID**.
   - A **Google Cloud OAuth 2.0 Desktop Client** (`YT_CLIENT_ID`, `YT_CLIENT_SECRET`) with **YouTube Data API v3** enabled, plus a generated OAuth token JSON file containing a `refresh_token`.
 - **Optional Integrations:**
-  - `video-use` skill directory (`VIDEO_USE_DIR`) for `helpers/timeline_view.py` and `helpers/transcribe.py`.
-  - `ELEVENLABS_API_KEY` if using `video-use`'s Scribe transcription helper.
+  - `video-use` skill directory (`VIDEO_USE_DIR`) for `helpers/timeline_view.py` (falls back to FFmpeg automatically if absent).
 
 ---
 
@@ -153,7 +152,7 @@ All configuration is loaded from `.env` via [app/config.py](app/config.py). See 
 | `TIMEZONE` | IANA timezone for scheduling | Optional (default: `Asia/Kolkata`) | `Asia/Kolkata` | No |
 | `POST_TIME` | Default daily publish time (24h `HH:MM`) | Optional (default: `21:00`) | `21:00` | No |
 | `STABILITY_SECONDS` | Wait time for file size/mtime stability | Optional (default: `5`) | `5` | No |
-| `ELEVENLABS_API_KEY` | Enables `video-use` Scribe audio transcription | Optional | `your_elevenlabs_key` | **Yes** |
+| `VIDEO_USE_DIR` | Optional path to `video-use` skill (`helpers/timeline_view.py`) | Optional (defaults to `./video-use`) | `D:\skills\video-use` | No |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot API token | Required for `run` / Telegram | `123456:ABC-DEF...` | **Yes** |
 | `TELEGRAM_CHAT_ID` | Authorized Telegram user/chat ID | Required for `run` / Telegram | `123456789` | **Yes** |
 | `YT_CLIENT_ID` | Google Cloud OAuth 2.0 Client ID | Required for YouTube upload | `...apps.googleusercontent.com` | **Yes** |
