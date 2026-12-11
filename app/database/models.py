@@ -1,0 +1,74 @@
+from __future__ import annotations
+
+from enum import Enum
+
+
+class VideoState(str, Enum):
+    DISCOVERED = "DISCOVERED"
+    WAITING_FOR_FILE_STABILITY = "WAITING_FOR_FILE_STABILITY"
+    INSPECTING = "INSPECTING"
+    GENERATING_METADATA = "GENERATING_METADATA"
+    GENERATING_THUMBNAIL = "GENERATING_THUMBNAIL"
+    WAITING_FOR_THUMBNAIL_APPROVAL = "WAITING_FOR_THUMBNAIL_APPROVAL"
+    WAITING_FOR_VIDEO_APPROVAL = "WAITING_FOR_VIDEO_APPROVAL"
+    WAITING_FOR_CUSTOM_SCHEDULE = "WAITING_FOR_CUSTOM_SCHEDULE"
+    APPROVED = "APPROVED"
+    UPLOADING = "UPLOADING"
+    UPLOAD_PROCESSING = "UPLOAD_PROCESSING"
+    SETTING_THUMBNAIL = "SETTING_THUMBNAIL"
+    SCHEDULED = "SCHEDULED"
+    DENIED = "DENIED"
+    FAILED = "FAILED"
+    RECOVERY_REQUIRED = "RECOVERY_REQUIRED"
+
+
+ALLOWED_TRANSITIONS: dict[VideoState, set[VideoState]] = {
+    VideoState.DISCOVERED: {VideoState.WAITING_FOR_FILE_STABILITY, VideoState.FAILED},
+    VideoState.WAITING_FOR_FILE_STABILITY: {VideoState.INSPECTING, VideoState.FAILED},
+    VideoState.INSPECTING: {VideoState.GENERATING_METADATA, VideoState.FAILED},
+    VideoState.GENERATING_METADATA: {VideoState.GENERATING_THUMBNAIL, VideoState.FAILED},
+    VideoState.GENERATING_THUMBNAIL: {VideoState.WAITING_FOR_THUMBNAIL_APPROVAL, VideoState.FAILED},
+    VideoState.WAITING_FOR_THUMBNAIL_APPROVAL: {
+        VideoState.GENERATING_THUMBNAIL,
+        VideoState.WAITING_FOR_VIDEO_APPROVAL,
+        VideoState.DENIED,
+        VideoState.FAILED,
+    },
+    VideoState.WAITING_FOR_VIDEO_APPROVAL: {
+        VideoState.WAITING_FOR_CUSTOM_SCHEDULE,
+        VideoState.APPROVED,
+        VideoState.DENIED,
+        VideoState.FAILED,
+    },
+    VideoState.WAITING_FOR_CUSTOM_SCHEDULE: {
+        VideoState.WAITING_FOR_VIDEO_APPROVAL,
+        VideoState.DENIED,
+        VideoState.FAILED,
+    },
+    VideoState.APPROVED: {VideoState.UPLOADING, VideoState.FAILED, VideoState.RECOVERY_REQUIRED},
+    VideoState.UPLOADING: {VideoState.UPLOAD_PROCESSING, VideoState.SETTING_THUMBNAIL, VideoState.FAILED, VideoState.RECOVERY_REQUIRED},
+    VideoState.UPLOAD_PROCESSING: {VideoState.SETTING_THUMBNAIL, VideoState.FAILED, VideoState.RECOVERY_REQUIRED},
+    VideoState.SETTING_THUMBNAIL: {VideoState.SCHEDULED, VideoState.FAILED, VideoState.RECOVERY_REQUIRED},
+    VideoState.SCHEDULED: set(),
+    VideoState.DENIED: set(),
+    VideoState.FAILED: {
+        VideoState.DISCOVERED,
+        VideoState.INSPECTING,
+        VideoState.GENERATING_METADATA,
+        VideoState.GENERATING_THUMBNAIL,
+        VideoState.APPROVED,
+        VideoState.UPLOADING,
+        VideoState.SETTING_THUMBNAIL,
+        VideoState.RECOVERY_REQUIRED,
+    },
+    VideoState.RECOVERY_REQUIRED: {
+        VideoState.SETTING_THUMBNAIL,
+        VideoState.SCHEDULED,
+        VideoState.UPLOADING,
+        VideoState.FAILED,
+    },
+}
+
+
+class InvalidStateTransition(ValueError):
+    pass

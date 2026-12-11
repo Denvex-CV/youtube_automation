@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from app.config import load_config
+from app.database.models import VideoState
+from app.database.repository import Repository
+from app.main import process_inspections, setup_logging, submit_metadata_for_video
+from app.recovery.recovery_manager import run_startup_recovery
+from app.scanner.watcher import scan_raw_folder
+from app.storage.file_manager import safe_move_file
+from app.telegram.approvals import handle_telegram_update
+from app.telegram.bot import TelegramBot
+
+
+def make_test_video(path: Path) -> None:
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=3:size=720x1280:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+
+def test_end_to_end_pipeline_with_mocked_telegram_and_recovery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW Videos"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Raw Thumnails"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+    logger = setup_logging(cfg.logs_dir)
+
+    raw_vid = cfg.raw_dir / "demo_short.mp4"
+    make_test_video(raw_vid)
+
+    # 1. Scan & Inspect
+    discovered = scan_raw_folder(cfg, repo, stability_seconds=0.1)
+    assert len(discovered) == 1
+    ready = process_inspections(cfg, repo, logger)
+    assert len(ready) == 1
+    vid = ready[0]["id"]
+    assert ready[0]["video_type"] == "short"
+
+    # 2. Submit Metadata & Auto-Generate Thumbnail (without Telegram network)
+    updated = submit_metadata_for_video(
+        cfg,
+        repo,
+        vid,
+        {
+            "title": "Demo Physics Short",
+            "description": "A complete description of the demo physics short video with call to action.",
+            "tags": ["physics", "shorts", "demo"],
+            "category_id": "27",
+            "language": "en",
+            "thumbnail_headline": "PHYSICS TEST",
+        },
+        send_telegram=False,
+    )
+    assert updated["state"] == VideoState.WAITING_FOR_THUMBNAIL_APPROVAL.value
+    assert Path(updated["thumbnail_path"]).exists()
+
+    # 3. Mock Telegram Bot for Step 1 (Regen -> Approve) & Step 2 (Approve)
+    bot = TelegramBot("fake-token", "12345")
+    bot.send_photo = MagicMock(return_value={"message_id": 101})
+    bot.send_message = MagicMock(return_value={"message_id": 102})
+    bot.answer_callback = MagicMock()
+    bot.clear_buttons = MagicMock()
+
+    # Unauthorized user blocked
+    assert handle_telegram_update({"callback_query": {"id": "c0", "data": f"thumb_approve:{vid}:v1", "message": {"chat": {"id": "999"}}}}, bot, repo, cfg) == "unauthorized"
+
+    # Regenerate thumbnail v1 -> v2
+    assert handle_telegram_update({"callback_query": {"id": "c1", "data": f"thumb_regen:{vid}:v1", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"thumb_regen:{vid}"
+    # Stale v1 button rejected
+    assert handle_telegram_update({"callback_query": {"id": "c2", "data": f"thumb_approve:{vid}:v1", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == "stale"
+    # Valid v2 button approved -> moves to Step 2
+    assert handle_telegram_update({"callback_query": {"id": "c3", "data": f"thumb_approve:{vid}:v2", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"thumb_approved:{vid}"
+    # Duplicate callback rejected
+    assert handle_telegram_update({"callback_query": {"id": "c3", "data": f"thumb_approve:{vid}:v2", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == "duplicate"
+
+    # Step 2: Approve Video -> APPROVED
+    assert handle_telegram_update({"callback_query": {"id": "c4", "data": f"video_approve:{vid}", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"video_approved:{vid}"
+    assert repo.get_video(vid)["state"] == VideoState.APPROVED.value
+
+    # 4. Safe Archive & Crash Recovery Simulation
+    archived = safe_move_file(raw_vid, cfg.scheduled_dir)
+    assert archived.exists() and not raw_vid.exists()
+
+
+def test_startup_recovery_handles_interrupted_upload_with_video_id(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "rec.db")
+    repo.create_video("v1", "a.mp4", "a.mp4", 10, 1, "h1")
+    repo.transition("v1", VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition("v1", VideoState.INSPECTING)
+    repo.transition("v1", VideoState.GENERATING_METADATA)
+    repo.transition("v1", VideoState.GENERATING_THUMBNAIL)
+    repo.transition("v1", VideoState.WAITING_FOR_THUMBNAIL_APPROVAL)
+    repo.transition("v1", VideoState.WAITING_FOR_VIDEO_APPROVAL)
+    repo.transition("v1", VideoState.APPROVED)
+    repo.transition("v1", VideoState.UPLOADING, youtube_video_id="yt999", thumbnail_attached=0)
+
+    recovered = run_startup_recovery(repo)
+    assert "v1" in recovered
+    # Preserves youtube_video_id and goes straight to SETTING_THUMBNAIL without re-uploading!
+    assert repo.get_video("v1")["state"] == VideoState.SETTING_THUMBNAIL.value

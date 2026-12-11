@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import signal
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from app.ai.metadata import MetadataValidationError, validate_metadata
+from app.ai.thumbnail import generate_thumbnail
+from app.config import AppConfig, load_config
+from app.database.models import VideoState
+from app.database.repository import Repository
+from app.recovery.recovery_manager import run_startup_recovery
+from app.scanner.validator import compute_sha256
+from app.scanner.watcher import scan_raw_folder
+from app.storage.file_manager import safe_move_file
+from app.telegram.approvals import handle_telegram_update, send_thumbnail_step
+from app.telegram.bot import TelegramBot
+from app.video.inspector import inspect_video
+from app.youtube.auth import get_access_token
+from app.youtube.thumbnails import set_youtube_thumbnail
+from app.youtube.uploader import list_scheduled_slots_on_youtube, resumable_upload
+
+
+def setup_logging(logs_dir: Path) -> logging.Logger:
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger("yt_auto")
+    if not logger.handlers:
+        logger.setLevel(logging.INFO)
+        fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+        fh = logging.FileHandler(logs_dir / "automation.log", encoding="utf-8")
+        fh.setFormatter(fmt)
+        sh = logging.StreamHandler(sys.stdout)
+        sh.setFormatter(fmt)
+        logger.addHandler(fh)
+        logger.addHandler(sh)
+    return logger
+
+
+def process_inspections(cfg: AppConfig, repo: Repository, logger: logging.Logger) -> list[dict[str, Any]]:
+    ready_for_meta: list[dict[str, Any]] = []
+    for video in repo.list_videos([VideoState.INSPECTING]):
+        vid = video["id"]
+        try:
+            probe = json.loads(video["probe_json"])
+            work_dir = cfg.data_dir / "inspect" / vid
+            insp = inspect_video(Path(video["original_path"]), probe, cfg, work_dir)
+            updated = repo.transition(
+                vid,
+                VideoState.GENERATING_METADATA,
+                video_type=insp["video_type"],
+                inspection_json=insp,
+            )
+            ready_for_meta.append(updated)
+            logger.info("Inspected %s (%s): filmstrip=%s", vid, insp["video_type"], insp.get("filmstrip_path"))
+        except Exception as exc:
+            logger.error("Inspection failed for %s: %s", vid, exc)
+            repo.transition(vid, VideoState.FAILED, last_error=str(exc))
+    return ready_for_meta
+
+
+def submit_metadata_for_video(
+    cfg: AppConfig,
+    repo: Repository,
+    video_id: str,
+    raw_meta: dict[str, Any],
+    send_telegram: bool = True,
+) -> dict[str, Any]:
+    video = repo.get_video(video_id)
+    if not video:
+        raise KeyError(f"Video not found: {video_id}")
+    if VideoState(video["state"]) != VideoState.GENERATING_METADATA:
+        raise ValueError(f"Video {video_id} is in state {video['state']}, expected GENERATING_METADATA")
+
+    validated = validate_metadata(
+        raw_meta,
+        video_type=video.get("video_type") or "long",
+        made_for_kids_policy=cfg.made_for_kids,
+    )
+    repo.transition(video_id, VideoState.GENERATING_THUMBNAIL, metadata_json=validated)
+
+    insp = json.loads(video["inspection_json"])
+    frames = insp.get("candidate_frames") or []
+    thumb_path = generate_thumbnail(
+        video_id=video_id,
+        version=1,
+        candidate_frames=frames,
+        headline=validated["thumbnail_headline"],
+        thumb_dir=cfg.thumb_dir,
+    )
+    updated = repo.transition(
+        video_id,
+        VideoState.WAITING_FOR_THUMBNAIL_APPROVAL,
+        thumbnail_path=str(thumb_path),
+        thumbnail_version=1,
+    )
+    if send_telegram and cfg.telegram_bot_token and cfg.telegram_chat_id:
+        bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        send_thumbnail_step(bot, repo, updated)
+    return updated
+
+
+def upload_and_schedule_ready(cfg: AppConfig, repo: Repository, logger: logging.Logger) -> None:
+    bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id) if (cfg.telegram_bot_token and cfg.telegram_chat_id) else None
+    ready = repo.list_videos([VideoState.APPROVED, VideoState.SETTING_THUMBNAIL])
+    if not ready:
+        return
+
+    token = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
+    for video in ready:
+        vid = video["id"]
+        st = VideoState(video["state"])
+        src_path = Path(video["original_path"])
+        try:
+            if not video.get("thumbnail_approved") or not video.get("video_approved"):
+                raise ValueError("Cannot upload without both thumbnail and video approvals")
+            if not src_path.exists():
+                raise FileNotFoundError(f"Video file missing before upload: {src_path}")
+            if video.get("sha256") and compute_sha256(src_path) != video["sha256"]:
+                raise ValueError("Video SHA-256 changed before upload; aborting")
+
+            yt_id = video.get("youtube_video_id")
+            if st == VideoState.APPROVED:
+                repo.transition(vid, VideoState.UPLOADING)
+                meta = json.loads(video["metadata_json"])
+                yt_id = resumable_upload(
+                    access_token=token,
+                    file_path=src_path,
+                    metadata=meta,
+                    publish_at_iso=video["scheduled_at_iso"],
+                    session_uri=video.get("upload_session_uri"),
+                    bytes_sent=int(video.get("upload_bytes_sent") or 0),
+                    on_progress=lambda uri, sent: repo.update_fields(vid, upload_session_uri=uri, upload_bytes_sent=sent),
+                )
+                repo.transition(vid, VideoState.SETTING_THUMBNAIL, youtube_video_id=yt_id)
+
+            if not video.get("thumbnail_attached"):
+                assert yt_id is not None
+                set_youtube_thumbnail(token, yt_id, Path(video["thumbnail_path"]))
+                repo.update_fields(vid, thumbnail_attached=1)
+
+            archived = safe_move_file(src_path, cfg.scheduled_dir)
+            repo.transition(vid, VideoState.SCHEDULED, archived_path=str(archived))
+            meta = json.loads(video["metadata_json"])
+            logger.info("Scheduled %s as YouTube video %s", vid, yt_id)
+            if bot:
+                bot.send_message(
+                    f"Uploaded & scheduled on YouTube!\n"
+                    f"Title: {meta['title']}\n"
+                    f"Scheduled: {video['scheduled_date']} {video['scheduled_time']} ({cfg.timezone})\n"
+                    f"Video ID: {yt_id}\n"
+                    f"Thumbnail: Verified\n"
+                    f"YT Studio: https://studio.youtube.com/video/{yt_id}/edit"
+                )
+        except Exception as exc:
+            logger.error("Upload/schedule failed for %s: %s", vid, exc)
+            target_state = VideoState.RECOVERY_REQUIRED if video.get("youtube_video_id") else VideoState.FAILED
+            repo.transition(vid, target_state, last_error=str(exc), retry_count=int(video.get("retry_count") or 0) + 1)
+            if bot:
+                bot.send_message(f"Upload failed for {video['filename']} ({target_state.value}): {str(exc)[:250]}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="yt-automation", description="Local YouTube Automation Engine")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("scan")
+    sub.add_parser("run")
+    sub.add_parser("status")
+    sub.add_parser("failed")
+    sub.add_parser("upload-approved")
+
+    p_meta = sub.add_parser("submit-metadata")
+    p_meta.add_argument("video_id")
+    p_meta.add_argument("--json", dest="json_str")
+    p_meta.add_argument("--json-file")
+    p_meta.add_argument("--no-telegram", action="store_true")
+
+    p_retry = sub.add_parser("retry")
+    p_retry.add_argument("video_id")
+
+    p_cancel = sub.add_parser("cancel")
+    p_cancel.add_argument("video_id")
+
+    args = parser.parse_args()
+    cfg = load_config()
+    cfg.ensure_dirs()
+    logger = setup_logging(cfg.logs_dir)
+    repo = Repository(cfg.db_path)
+
+    recovered = run_startup_recovery(repo)
+    if recovered:
+        logger.info("Recovered interrupted videos: %s", recovered)
+
+    if args.cmd == "status":
+        all_v = repo.list_videos()
+        print(f"DB: {cfg.db_path} ({len(all_v)} total)")
+        for v in all_v:
+            print(f"  {v['id']} | {v['state']} | {v['filename']} | yt={v.get('youtube_video_id') or '-'}")
+        return 0
+
+    if args.cmd == "failed":
+        bad = repo.list_videos([VideoState.FAILED, VideoState.RECOVERY_REQUIRED])
+        if not bad:
+            print("No failed or recovery-required videos.")
+        for v in bad:
+            print(f"{v['id']} | {v['state']} | {v['filename']} | error={v.get('last_error')}")
+        return 0
+
+    if args.cmd == "retry":
+        v = repo.get_video(args.video_id)
+        if not v:
+            print(f"Video not found: {args.video_id}")
+            return 1
+        target = VideoState.SETTING_THUMBNAIL if v.get("youtube_video_id") else VideoState.DISCOVERED
+        repo.transition(args.video_id, target, last_error=None)
+        print(f"Reset {args.video_id} to {target.value}")
+        return 0
+
+    if args.cmd == "cancel":
+        v = repo.get_video(args.video_id)
+        if not v:
+            print(f"Video not found: {args.video_id}")
+            return 1
+        repo.transition(args.video_id, VideoState.FAILED, last_error="Cancelled by operator")
+        print(f"Cancelled {args.video_id}")
+        return 0
+
+    if args.cmd == "scan":
+        scan_raw_folder(cfg, repo)
+        ready = process_inspections(cfg, repo, logger)
+        waiting_meta = repo.list_videos([VideoState.GENERATING_METADATA])
+        for v in waiting_meta:
+            insp = json.loads(v["inspection_json"])
+            print(f"NEEDS_METADATA {v['id']} | {v['filename']} | {v['video_type']} | filmstrip={insp.get('filmstrip_path')}")
+        if not waiting_meta and not ready:
+            print("No videos awaiting metadata.")
+        return 0
+
+    if args.cmd == "submit-metadata":
+        raw_text = Path(args.json_file).read_text(encoding="utf-8") if args.json_file else args.json_str
+        if not raw_text:
+            print("Provide --json or --json-file", file=sys.stderr)
+            return 1
+        try:
+            updated = submit_metadata_for_video(cfg, repo, args.video_id, json.loads(raw_text), send_telegram=not args.no_telegram)
+            print(f"Submitted metadata & thumbnail for {updated['id']} -> {updated['state']}")
+            return 0
+        except MetadataValidationError as exc:
+            print(f"Metadata validation error: {exc}", file=sys.stderr)
+            return 1
+
+    if args.cmd == "upload-approved":
+        upload_and_schedule_ready(cfg, repo, logger)
+        return 0
+
+    if args.cmd == "run":
+        errs = cfg.validate(require_external=True)
+        if errs:
+            logger.error("Config validation failed: %s", "; ".join(errs))
+            return 1
+        bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+        offset_file = cfg.data_dir / "tg_offset.txt"
+        offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
+        running = True
+
+        def _stop(_sig: int, _frame: Any) -> None:
+            nonlocal running
+            running = False
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+
+        logger.info("YouTube Automation Engine running (RAW=%s)...", cfg.raw_dir)
+        while running:
+            try:
+                scan_raw_folder(cfg, repo)
+                process_inspections(cfg, repo, logger)
+                ext_slots: set[str] = set()
+                try:
+                    tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
+                    ext_slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
+                except Exception:
+                    pass
+
+                updates = bot.get_updates(offset=offset, timeout=20)
+                for u in updates:
+                    offset = max(offset, int(u["update_id"]) + 1)
+                    handle_telegram_update(u, bot, repo, cfg, external_slots=ext_slots)
+                offset_file.write_text(str(offset), encoding="utf-8")
+
+                upload_and_schedule_ready(cfg, repo, logger)
+            except Exception as exc:
+                logger.error("Loop error: %s", exc)
+                time.sleep(3)
+        logger.info("Graceful shutdown complete.")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
