@@ -4,8 +4,16 @@ Production-hardened local YouTube automation pipeline on Windows with SQLite per
 
 ## Installation
 
+Run `setup.bat` first — it asks for your **RAW Videos** folder and **Thumbnails** folder, saves them into `.env`, creates the folders, and installs Python dependencies into `.venv`:
+
 ```powershell
-cd E:\Videos\youtube-automation
+cd youtube-automation
+.\setup.bat
+```
+
+Or set up manually:
+
+```powershell
 python -m venv .venv
 .\.venv\Scripts\pip.exe install -r requirements.txt
 copy .env.example .env

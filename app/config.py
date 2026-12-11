@@ -67,10 +67,10 @@ def load_config(root_dir: Path | None = None) -> AppConfig:
     yt_token_file = tok_raw if tok_raw.is_absolute() else (root / tok_raw).resolve()
     return AppConfig(
         root_dir=root,
-        raw_dir=Path(os.environ.get("RAW_DIR", r"E:\Videos\RAW Videos")).resolve(),
-        scheduled_dir=Path(os.environ.get("SCHEDULED_DIR", r"E:\Videos\Scheduled")).resolve(),
-        denied_dir=Path(os.environ.get("DENIED_DIR", r"E:\Videos\Denied")).resolve(),
-        thumb_dir=Path(os.environ.get("THUMB_DIR", r"E:\Pictures\Raw Thumnails")).resolve(),
+        raw_dir=Path(os.environ.get("RAW_DIR") or (root / "RAW Videos")).resolve(),
+        scheduled_dir=Path(os.environ.get("SCHEDULED_DIR") or (root / "Scheduled")).resolve(),
+        denied_dir=Path(os.environ.get("DENIED_DIR") or (root / "Denied")).resolve(),
+        thumb_dir=Path(os.environ.get("THUMB_DIR") or (root / "thumbnails")).resolve(),
         data_dir=data_dir.resolve(),
         logs_dir=(root / "logs").resolve(),
         db_path=(data_dir / "automation.db").resolve(),
