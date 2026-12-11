@@ -125,7 +125,7 @@ flowchart TD
    ```powershell
    .\setup.bat
    ```
-   `setup.bat` prompts for your **RAW Videos** folder and **Thumbnails** folder, creates `RAW_DIR`, `SCHEDULED_DIR`, `DENIED_DIR`, and `THUMB_DIR`, writes them to `.env` (from `.env.example`), creates `.venv`, and installs `requirements.txt`.
+   `setup.bat` prompts for your **RAW Videos**, **Raw Thumbnails**, **Scheduled Videos**, **Denied Videos**, and **Accepted Videos** folders, creates them, writes `RAW_DIR`, `THUMB_DIR`, `SCHEDULED_DIR`, `DENIED_DIR`, and `ACCEPTED_DIR` to `.env` (from `.env.example`), creates `.venv`, and installs `requirements.txt`.
 
    *(Alternatively, create `.venv`, run `.\.venv\Scripts\pip.exe install -r requirements.txt`, and copy `.env.example` to `.env` manually.)*
 
@@ -146,9 +146,10 @@ All configuration is loaded from `.env` via [app/config.py](app/config.py). See 
 | Variable | Purpose | Required | Format / Example | Sensitive |
 |---|---|---|---|---|
 | `RAW_DIR` | Input folder watched for new videos | Optional (defaults to `./RAW Videos`) | `D:\Videos\RAW Videos` | No |
+| `THUMB_DIR` | Output folder for generated `1280x720` thumbnails | Optional (defaults to `./thumbnails`) | `D:\Pictures\Raw Thumbnails` | No |
 | `SCHEDULED_DIR` | Archive folder for uploaded & scheduled videos | Optional (defaults to `./Scheduled`) | `D:\Videos\Scheduled` | No |
 | `DENIED_DIR` | Archive folder for denied videos | Optional (defaults to `./Denied`) | `D:\Videos\Denied` | No |
-| `THUMB_DIR` | Output folder for generated `1280x720` thumbnails | Optional (defaults to `./thumbnails`) | `D:\Pictures\Raw Thumbnails` | No |
+| `ACCEPTED_DIR` | Staging folder for approved videos awaiting/during upload | Optional (defaults to `./Accepted`) | `D:\Videos\Accepted` | No |
 | `TIMEZONE` | IANA timezone for scheduling | Optional (default: `Asia/Kolkata`) | `Asia/Kolkata` | No |
 | `POST_TIME` | Default daily publish time (24h `HH:MM`) | Optional (default: `21:00`) | `21:00` | No |
 | `STABILITY_SECONDS` | Wait time for file size/mtime stability | Optional (default: `5`) | `5` | No |

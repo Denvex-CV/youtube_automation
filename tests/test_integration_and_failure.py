@@ -35,6 +35,7 @@ def test_end_to_end_pipeline_with_mocked_telegram_and_recovery(tmp_path: Path, m
     monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW Videos"))
     monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
     monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted Videos"))
     monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Raw Thumnails"))
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
@@ -99,13 +100,18 @@ def test_end_to_end_pipeline_with_mocked_telegram_and_recovery(tmp_path: Path, m
     # Duplicate callback rejected
     assert handle_telegram_update({"callback_query": {"id": "c3", "data": f"thumb_approve:{vid}:v2", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == "duplicate"
 
-    # Step 2: Approve Video -> APPROVED
+    # Step 2: Approve Video -> APPROVED (moves file from RAW_DIR to ACCEPTED_DIR)
     assert handle_telegram_update({"callback_query": {"id": "c4", "data": f"video_approve:{vid}", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"video_approved:{vid}"
-    assert repo.get_video(vid)["state"] == VideoState.APPROVED.value
+    approved_rec = repo.get_video(vid)
+    assert approved_rec["state"] == VideoState.APPROVED.value
+    accepted_vid = Path(approved_rec["original_path"])
+    assert accepted_vid.parent == cfg.accepted_dir
+    assert accepted_vid.exists() and not raw_vid.exists()
 
-    # 4. Safe Archive & Crash Recovery Simulation
-    archived = safe_move_file(raw_vid, cfg.scheduled_dir)
-    assert archived.exists() and not raw_vid.exists()
+    # 4. Safe Archive & Crash Recovery Simulation (ACCEPTED_DIR -> SCHEDULED_DIR)
+    archived = safe_move_file(accepted_vid, cfg.scheduled_dir)
+    assert archived.parent == cfg.scheduled_dir
+    assert archived.exists() and not accepted_vid.exists()
 
 
 def test_startup_recovery_handles_interrupted_upload_with_video_id(tmp_path: Path) -> None:
@@ -124,3 +130,43 @@ def test_startup_recovery_handles_interrupted_upload_with_video_id(tmp_path: Pat
     assert "v1" in recovered
     # Preserves youtube_video_id and goes straight to SETTING_THUMBNAIL without re-uploading!
     assert repo.get_video("v1")["state"] == VideoState.SETTING_THUMBNAIL.value
+
+
+def test_deny_moves_video_to_denied_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW Videos"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Raw Thumbnails"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied Videos"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted Videos"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+
+    raw_vid = cfg.raw_dir / "reject_me.mp4"
+    raw_vid.write_bytes(b"dummy")
+    repo.create_video("v_deny", str(raw_vid), raw_vid.name, 5, 1, "h_deny")
+    repo.transition("v_deny", VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition("v_deny", VideoState.INSPECTING)
+    repo.transition("v_deny", VideoState.GENERATING_METADATA)
+    repo.transition("v_deny", VideoState.GENERATING_THUMBNAIL)
+    repo.transition("v_deny", VideoState.WAITING_FOR_THUMBNAIL_APPROVAL)
+
+    bot = TelegramBot("fake-token", "12345")
+    bot.answer_callback = MagicMock()
+    bot.send_message = MagicMock()
+
+    res = handle_telegram_update(
+        {"callback_query": {"id": "c_deny", "data": "deny:v_deny", "message": {"chat": {"id": "12345"}}}},
+        bot,
+        repo,
+        cfg,
+    )
+    assert res == "denied:v_deny"
+    rec = repo.get_video("v_deny")
+    assert rec["state"] == VideoState.DENIED.value
+    assert not raw_vid.exists()
+    assert Path(rec["archived_path"]).parent == cfg.denied_dir
+    assert Path(rec["archived_path"]).exists()

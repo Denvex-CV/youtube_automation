@@ -148,9 +148,24 @@ def handle_telegram_update(
             if st != VideoState.WAITING_FOR_VIDEO_APPROVAL:
                 bot.answer_callback(cb_id, "Video is not awaiting approval")
                 return "stale"
-            bot.answer_callback(cb_id, "Approved! Queued for upload...")
+            src = Path(video["original_path"])
+            try:
+                if src.exists() and src.parent.resolve() != cfg.accepted_dir.resolve():
+                    accepted_path = safe_move_file(src, cfg.accepted_dir)
+                else:
+                    accepted_path = src
+            except OSError as exc:
+                bot.answer_callback(cb_id, "Move to Accepted folder failed")
+                bot.send_message(f"Could not move {video['filename']} to Accepted folder: {exc}")
+                return f"error:{video['id']}"
+            bot.answer_callback(cb_id, "Approved! Moved to Accepted folder & queued for upload...")
             repo.record_approval(video["id"], "video", "approve", str(chat_id), cb.get("data"))
-            repo.transition(video["id"], VideoState.APPROVED, video_approved=1)
+            repo.transition(
+                video["id"],
+                VideoState.APPROVED,
+                video_approved=1,
+                original_path=str(accepted_path),
+            )
             return f"video_approved:{video['id']}"
 
         if parsed.action == "reschedule":

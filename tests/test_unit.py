@@ -9,6 +9,7 @@ from PIL import Image
 
 from app.ai.metadata import MetadataValidationError, validate_metadata
 from app.ai.thumbnail import ThumbnailValidationError, generate_thumbnail, select_best_frame, validate_thumbnail
+from app.config import load_config
 from app.database.models import InvalidStateTransition, VideoState
 from app.database.repository import Repository
 from app.scanner.validator import compute_sha256, is_safe_child_path
@@ -126,3 +127,115 @@ def test_callback_parser_and_deduplication(tmp_path: Path) -> None:
     repo = Repository(tmp_path / "test.db")
     assert repo.mark_callback_processed("cb1") is True
     assert repo.mark_callback_processed("cb1") is False
+
+
+def test_config_loads_five_folders_with_spaces_and_detects_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for k in ("RAW_DIR", "THUMB_DIR", "SCHEDULED_DIR", "DENIED_DIR", "ACCEPTED_DIR"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Backward compatibility when ACCEPTED_DIR is omitted
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"RAW_DIR={tmp_path / 'My Raw Videos'}\n"
+        f"THUMB_DIR={tmp_path / 'My Raw Thumbs'}\n"
+        f"SCHEDULED_DIR={tmp_path / 'My Scheduled'}\n"
+        f"DENIED_DIR={tmp_path / 'My Denied'}\n",
+        encoding="utf-8",
+    )
+    cfg_compat = load_config(tmp_path)
+    assert cfg_compat.raw_dir == (tmp_path / "My Raw Videos").resolve()
+    assert cfg_compat.accepted_dir == (tmp_path / "Accepted").resolve()
+    assert cfg_compat.validate() == []
+
+    # Explicit ACCEPTED_DIR with spaces
+    for k in ("RAW_DIR", "THUMB_DIR", "SCHEDULED_DIR", "DENIED_DIR", "ACCEPTED_DIR"):
+        monkeypatch.delenv(k, raising=False)
+    env_file.write_text(
+        f"RAW_DIR={tmp_path / 'My Raw Videos'}\n"
+        f"THUMB_DIR={tmp_path / 'My Raw Thumbs'}\n"
+        f"SCHEDULED_DIR={tmp_path / 'My Scheduled'}\n"
+        f"DENIED_DIR={tmp_path / 'My Denied'}\n"
+        f"ACCEPTED_DIR={tmp_path / 'My Accepted Videos'}\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    assert cfg.accepted_dir == (tmp_path / "My Accepted Videos").resolve()
+    assert cfg.accepted_dir.is_dir()
+    assert cfg.validate() == []
+
+    # Conflict detection when two folders resolve to the same path
+    monkeypatch.setenv("ACCEPTED_DIR", str(cfg.raw_dir))
+    cfg_conflict = load_config(tmp_path)
+    errs = cfg_conflict.validate()
+    assert any("Conflicting folder paths" in e for e in errs)
+
+
+def test_setup_bat_prompts_five_paths_and_preserves_env(tmp_path: Path) -> None:
+    import os
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    shutil.copy2(repo_root / "setup.bat", tmp_path / "setup.bat")
+    shutil.copy2(repo_root / ".env.example", tmp_path / ".env.example")
+    # Create dummy .venv marker so setup.bat skips pip install during test
+    venv_scripts = tmp_path / ".venv" / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    (venv_scripts / "python.exe").write_text("", encoding="utf-8")
+
+    # Verify setup.bat contains all 5 interactive prompts
+    bat_src = (tmp_path / "setup.bat").read_text(encoding="utf-8")
+    for prompt_var in ("USER_RAW_DIR", "USER_THUMB_DIR", "USER_SCHED_DIR", "USER_DENIED_DIR", "USER_ACCEPTED_DIR"):
+        assert f'set /p "{prompt_var}=' in bat_src
+
+    # Pre-existing .env with an unrelated secret & duplicate-free update check
+    (tmp_path / ".env").write_text(
+        "RAW_DIR=C:\\OldRaw\nTELEGRAM_BOT_TOKEN=keep-this-token\nTIMEZONE=Asia/Kolkata\n",
+        encoding="utf-8",
+    )
+
+    p_raw = tmp_path / "1 Raw Videos"
+    p_thumb = tmp_path / "2 Raw Thumbnails"
+    p_sched = tmp_path / "3 Scheduled Videos"
+    p_denied = tmp_path / "4 Denied Videos"
+    p_accepted = tmp_path / "5 Accepted Videos"
+
+    # Strip trailing 'pause' for non-interactive test execution; pass DEVNULL so set /p keeps env values
+    bat_text = bat_src.replace("\npause", "\nrem pause")
+    (tmp_path / "setup.bat").write_text(bat_text, encoding="utf-8")
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "USER_RAW_DIR": f'"{p_raw}"',
+            "USER_THUMB_DIR": str(p_thumb),
+            "USER_SCHED_DIR": str(p_sched),
+            "USER_DENIED_DIR": str(p_denied),
+            "USER_ACCEPTED_DIR": str(p_accepted),
+        }
+    )
+    proc = subprocess.run(
+        ["cmd.exe", "/c", str(tmp_path / "setup.bat")],
+        cwd=str(tmp_path),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    for p in (p_raw, p_thumb, p_sched, p_denied, p_accepted):
+        assert p.is_dir()
+
+    raw_bytes = (tmp_path / ".env").read_bytes()
+    assert not raw_bytes.startswith(b"\xef\xbb\xbf")
+    env_lines = raw_bytes.decode("utf-8").splitlines()
+    assert "TELEGRAM_BOT_TOKEN=keep-this-token" in env_lines
+    assert "TIMEZONE=Asia/Kolkata" in env_lines
+    assert f"RAW_DIR={p_raw}" in env_lines
+    assert f"THUMB_DIR={p_thumb}" in env_lines
+    assert f"SCHEDULED_DIR={p_sched}" in env_lines
+    assert f"DENIED_DIR={p_denied}" in env_lines
+    assert f"ACCEPTED_DIR={p_accepted}" in env_lines
+    assert sum(1 for l in env_lines if l.startswith("RAW_DIR=")) == 1

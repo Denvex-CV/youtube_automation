@@ -25,6 +25,7 @@ class AppConfig:
     raw_dir: Path
     scheduled_dir: Path
     denied_dir: Path
+    accepted_dir: Path
     thumb_dir: Path
     data_dir: Path
     logs_dir: Path
@@ -41,11 +42,41 @@ class AppConfig:
     video_use_dir: Path
 
     def ensure_dirs(self) -> None:
-        for d in (self.raw_dir, self.scheduled_dir, self.denied_dir, self.thumb_dir, self.data_dir, self.logs_dir):
-            d.mkdir(parents=True, exist_ok=True)
+        for d in (
+            self.raw_dir,
+            self.scheduled_dir,
+            self.denied_dir,
+            self.accepted_dir,
+            self.thumb_dir,
+            self.data_dir,
+            self.logs_dir,
+        ):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise OSError(f"Cannot create or access directory '{d}': {exc}") from exc
 
     def validate(self, require_external: bool = False) -> list[str]:
         errors: list[str] = []
+        folder_map = {
+            "RAW_DIR": self.raw_dir,
+            "THUMB_DIR": self.thumb_dir,
+            "SCHEDULED_DIR": self.scheduled_dir,
+            "DENIED_DIR": self.denied_dir,
+            "ACCEPTED_DIR": self.accepted_dir,
+        }
+        seen_paths: dict[str, str] = {}
+        for name, path in folder_map.items():
+            if path.exists() and not path.is_dir():
+                errors.append(f"{name} points to a file instead of a directory: {path}")
+            norm = os.path.normcase(str(path.resolve()))
+            if norm in seen_paths:
+                errors.append(
+                    f"Conflicting folder paths: {seen_paths[norm]} and {name} both resolve to {path}"
+                )
+            else:
+                seen_paths[norm] = name
+
         if require_external:
             if not self.telegram_bot_token:
                 errors.append("TELEGRAM_BOT_TOKEN is missing")
@@ -69,6 +100,7 @@ def load_config(root_dir: Path | None = None) -> AppConfig:
         raw_dir=Path(os.environ.get("RAW_DIR") or (root / "RAW Videos")).resolve(),
         scheduled_dir=Path(os.environ.get("SCHEDULED_DIR") or (root / "Scheduled")).resolve(),
         denied_dir=Path(os.environ.get("DENIED_DIR") or (root / "Denied")).resolve(),
+        accepted_dir=Path(os.environ.get("ACCEPTED_DIR") or (root / "Accepted")).resolve(),
         thumb_dir=Path(os.environ.get("THUMB_DIR") or (root / "thumbnails")).resolve(),
         data_dir=data_dir.resolve(),
         logs_dir=(root / "logs").resolve(),
