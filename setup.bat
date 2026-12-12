@@ -86,6 +86,15 @@ if not exist ".venv\Scripts\python.exe" (
   .\.venv\Scripts\pip.exe install -r requirements.txt
 )
 
+if exist "dotnet\TelegramFastPoller\TelegramFastPoller.csproj" (
+  where dotnet >nul 2>&1
+  if not errorlevel 1 (
+    echo Building C# HTTP/2 TelegramFastPoller...
+    dotnet build "dotnet\TelegramFastPoller\TelegramFastPoller.csproj" -c Release --nologo -v q
+    if errorlevel 1 echo Warning: Could not build TelegramFastPoller; Python keep-alive fallback will be used.
+  )
+)
+
 echo.
 echo Setup complete! Next: fill in your Telegram and YouTube OAuth keys in .env, then run:
 echo   .\.venv\Scripts\python.exe -m app.main run

@@ -5,6 +5,7 @@ import json
 import logging
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from app.scanner.watcher import scan_raw_folder
 from app.storage.file_manager import safe_move_file
 from app.telegram.approvals import handle_telegram_update, send_thumbnail_step
 from app.telegram.bot import TelegramBot
+from app.telegram.fast_bridge import CSharpTelegramBridge, find_or_build_poller
 from app.video.inspector import inspect_video
 from app.youtube.auth import get_access_token
 from app.youtube.thumbnails import set_youtube_thumbnail
@@ -100,16 +102,39 @@ def submit_metadata_for_video(
     )
     if send_telegram and cfg.telegram_bot_token and cfg.telegram_chat_id:
         bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
-        send_thumbnail_step(bot, repo, updated)
+        try:
+            send_thumbnail_step(bot, repo, updated)
+        finally:
+            bot.close()
     return updated
 
 
-def upload_and_schedule_ready(cfg: AppConfig, repo: Repository, logger: logging.Logger) -> None:
-    bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id) if (cfg.telegram_bot_token and cfg.telegram_chat_id) else None
-    ready = repo.list_videos([VideoState.APPROVED, VideoState.SETTING_THUMBNAIL])
-    if not ready:
-        return
+def upload_and_schedule_ready(
+    cfg: AppConfig,
+    repo: Repository,
+    logger: logging.Logger,
+    bot: TelegramBot | None = None,
+) -> None:
+    owns_bot = bot is None and bool(cfg.telegram_bot_token and cfg.telegram_chat_id)
+    if owns_bot:
+        bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+    try:
+        ready = repo.list_videos([VideoState.APPROVED, VideoState.SETTING_THUMBNAIL])
+        if not ready:
+            return
+        _run_uploads(cfg, repo, logger, bot, ready)
+    finally:
+        if owns_bot and bot is not None:
+            bot.close()
 
+
+def _run_uploads(
+    cfg: AppConfig,
+    repo: Repository,
+    logger: logging.Logger,
+    bot: TelegramBot | None,
+    ready: list[dict[str, Any]],
+) -> None:
     token = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
     for video in ready:
         vid = video["id"]
@@ -187,20 +212,23 @@ def poll_telegram_once(
     if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
         return 0
     bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
-    offset_file = cfg.data_dir / "tg_offset.txt"
-    offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
-    ext_slots: set[str] = set()
     try:
-        tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
-        ext_slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
-    except Exception:
-        pass
-    updates = bot.get_updates(offset=offset, timeout=timeout)
-    for u in updates:
-        offset = max(offset, int(u["update_id"]) + 1)
-        handle_telegram_update(u, bot, repo, cfg, external_slots=ext_slots)
-    offset_file.write_text(str(offset), encoding="utf-8")
-    return len(updates)
+        offset_file = cfg.data_dir / "tg_offset.txt"
+        offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
+        ext_slots: set[str] = set()
+        try:
+            tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
+            ext_slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
+        except Exception:
+            pass
+        updates = bot.get_updates(offset=offset, timeout=timeout)
+        for u in updates:
+            offset = max(offset, int(u["update_id"]) + 1)
+            handle_telegram_update(u, bot, repo, cfg, external_slots=ext_slots)
+        offset_file.write_text(str(offset), encoding="utf-8")
+        return len(updates)
+    finally:
+        bot.close()
 
 
 def main() -> int:
@@ -311,40 +339,111 @@ def main() -> int:
         if errs:
             logger.error("Config validation failed: %s", "; ".join(errs))
             return 1
-        bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+
         offset_file = cfg.data_dir / "tg_offset.txt"
         offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
-        running = True
+
+        stop_event = threading.Event()
+        upload_wake = threading.Event()
+        ext_slots_lock = threading.Lock()
+        ext_slots_cache: set[str] = set()
 
         def _stop(_sig: int, _frame: Any) -> None:
-            nonlocal running
-            running = False
+            stop_event.set()
+            upload_wake.set()
 
         signal.signal(signal.SIGINT, _stop)
         signal.signal(signal.SIGTERM, _stop)
 
-        logger.info("YouTube Automation Engine running (RAW=%s)...", cfg.raw_dir)
-        while running:
-            try:
-                scan_raw_folder(cfg, repo)
-                process_inspections(cfg, repo, logger)
-                ext_slots: set[str] = set()
+        def scanner_worker() -> None:
+            scan_repo = Repository(cfg.db_path)
+            while not stop_event.is_set():
                 try:
-                    tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
-                    ext_slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
-                except Exception:
-                    pass
+                    scan_raw_folder(cfg, scan_repo)
+                    process_inspections(cfg, scan_repo, logger)
+                except Exception as exc:
+                    logger.error("Scanner worker error: %s", exc)
+                stop_event.wait(2.0)
 
-                updates = bot.get_updates(offset=offset, timeout=20)
-                for u in updates:
-                    offset = max(offset, int(u["update_id"]) + 1)
-                    handle_telegram_update(u, bot, repo, cfg, external_slots=ext_slots)
-                offset_file.write_text(str(offset), encoding="utf-8")
+        def youtube_worker() -> None:
+            yt_repo = Repository(cfg.db_path)
+            last_slot_sync = 0.0
+            while not stop_event.is_set():
+                try:
+                    now_ts = time.monotonic()
+                    if now_ts - last_slot_sync >= 60.0:
+                        try:
+                            tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
+                            slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
+                            with ext_slots_lock:
+                                ext_slots_cache.clear()
+                                ext_slots_cache.update(slots)
+                        except Exception:
+                            pass
+                        last_slot_sync = now_ts
+                    upload_and_schedule_ready(cfg, yt_repo, logger, bot=bot)
+                except Exception as exc:
+                    logger.error("YouTube worker error: %s", exc)
+                upload_wake.wait(timeout=10.0)
+                upload_wake.clear()
 
-                upload_and_schedule_ready(cfg, repo, logger)
+        bridge: CSharpTelegramBridge | None = None
+        poller_cmd = find_or_build_poller(cfg.root_dir, logger)
+        if poller_cmd:
+            try:
+                bridge = CSharpTelegramBridge(
+                    poller_cmd,
+                    cfg.telegram_bot_token,
+                    cfg.telegram_chat_id,
+                    offset=offset,
+                    poll_timeout=25,
+                    logger=logger,
+                )
             except Exception as exc:
-                logger.error("Loop error: %s", exc)
-                time.sleep(3)
+                logger.warning("Failed to start C# TelegramFastPoller (using Python keep-alive fallback): %s", exc)
+                bridge = None
+
+        bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id, bridge=bridge)
+        t_scan = threading.Thread(target=scanner_worker, daemon=True, name="yt-scanner")
+        t_yt = threading.Thread(target=youtube_worker, daemon=True, name="yt-uploader")
+        t_scan.start()
+        t_yt.start()
+
+        mode_name = "C# HTTP/2 TelegramFastPoller" if (bridge and bridge.is_alive()) else "Python keep-alive poller"
+        logger.info("YouTube Automation Engine running (%s, RAW=%s)...", mode_name, cfg.raw_dir)
+        try:
+            while not stop_event.is_set():
+                try:
+                    if bridge is not None and bridge.is_alive():
+                        updates = bridge.drain_updates(wait_seconds=0.5)
+                    else:
+                        if bridge is not None:
+                            logger.warning("C# TelegramFastPoller exited; switching to Python keep-alive polling.")
+                            bridge.close()
+                            bridge = None
+                            bot.bridge = None
+                        updates = bot.get_updates(offset=offset, timeout=20)
+
+                    for u in updates:
+                        offset = max(offset, int(u["update_id"]) + 1)
+                        with ext_slots_lock:
+                            cur_slots = set(ext_slots_cache)
+                        res = handle_telegram_update(u, bot, repo, cfg, external_slots=cur_slots)
+                        if isinstance(res, str) and res.startswith("video_approved:"):
+                            upload_wake.set()
+                    if updates:
+                        offset_file.write_text(str(offset), encoding="utf-8")
+                except Exception as exc:
+                    logger.error("Telegram loop error: %s", exc)
+                    stop_event.wait(1.5)
+        finally:
+            stop_event.set()
+            upload_wake.set()
+            t_scan.join(timeout=3.0)
+            t_yt.join(timeout=3.0)
+            if bridge is not None:
+                bridge.close()
+            bot.close()
         logger.info("Graceful shutdown complete.")
         return 0
 

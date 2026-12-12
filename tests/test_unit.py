@@ -296,3 +296,59 @@ def test_setup_bat_prompts_five_paths_and_preserves_env(tmp_path: Path) -> None:
     assert f"DENIED_DIR={p_denied}" in env_lines
     assert f"ACCEPTED_DIR={p_accepted}" in env_lines
     assert sum(1 for l in env_lines if l.startswith("RAW_DIR=")) == 1
+
+
+def test_telegram_bot_keepalive_reuse_and_bridge_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+    import json
+    from unittest.mock import MagicMock
+    from app.telegram.bot import TelegramBot
+
+    created_conns = []
+
+    class FakeResp:
+        status = 200
+
+        def __init__(self, body: bytes):
+            self._body = body
+
+        def read(self) -> bytes:
+            return self._body
+
+    class FakeHTTPSConnection:
+        def __init__(self, host, timeout=35.0):
+            self.host = host
+            self.timeout = timeout
+            self.sock = None
+            self.requests = 0
+            created_conns.append(self)
+
+        def request(self, method, path, body=None, headers=None):
+            self.requests += 1
+            if self.requests == 3:
+                raise http.client.RemoteDisconnected("stale")
+
+        def getresponse(self):
+            return FakeResp(json.dumps({"ok": True, "result": {"ok": True}}).encode("utf-8"))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", FakeHTTPSConnection)
+    bot = TelegramBot("tok", "123")
+    bot.call_json("getMe", {})
+    bot.call_json("getMe", {})
+    assert len(created_conns) == 1  # Reused keep-alive TLS connection!
+
+    # Reconnects transparently if keep-alive socket closed remotely
+    bot.call_json("getMe", {})
+    assert len(created_conns) == 2
+    bot.close()
+
+    # Delegates to C# bridge when active
+    bridge = MagicMock()
+    bridge.is_alive.return_value = True
+    bridge.call_json.return_value = {"message_id": 77}
+    fast_bot = TelegramBot("tok", "123", bridge=bridge)
+    assert fast_bot.send_message("hi") == {"message_id": 77}
+    bridge.call_json.assert_called_once()

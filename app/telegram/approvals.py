@@ -114,21 +114,27 @@ def handle_telegram_update(
     cb = update.get("callback_query")
     if cb:
         cb_id = str(cb["id"])
+        pre_answered = bool(update.get("_pre_answered"))
+
+        def ack(text: str) -> None:
+            if not pre_answered:
+                bot.answer_callback(cb_id, text)
+
         chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
         if not bot.is_authorized(chat_id):
             return "unauthorized"
         if not repo.mark_callback_processed(cb_id):
-            bot.answer_callback(cb_id, "Already processed")
+            ack("Already processed")
             return "duplicate"
 
         parsed = parse_callback_data(cb.get("data", ""))
         if not parsed:
-            bot.answer_callback(cb_id, "Invalid action")
+            ack("Invalid action")
             return None
 
         video = repo.get_video(parsed.video_id)
         if not video:
-            bot.answer_callback(cb_id, "Video not found")
+            ack("Video not found")
             return None
 
         st = VideoState(video["state"])
@@ -136,9 +142,9 @@ def handle_telegram_update(
             if st != VideoState.WAITING_FOR_THUMBNAIL_APPROVAL or (
                 parsed.version is not None and parsed.version != int(video["thumbnail_version"])
             ):
-                bot.answer_callback(cb_id, "Stale thumbnail button")
+                ack("Stale thumbnail button")
                 return "stale"
-            bot.answer_callback(cb_id, "Thumbnail approved!")
+            ack("Thumbnail approved!")
             repo.record_approval(video["id"], "thumbnail", "approve", str(chat_id), cb.get("data"))
             d_str, t_str, dt = next_available_slot(repo, cfg.post_time, cfg.timezone, external_slots)
             iso = reserve_or_raise(repo, video["id"], d_str, t_str, dt, external_slots)
@@ -157,9 +163,9 @@ def handle_telegram_update(
             if st != VideoState.WAITING_FOR_THUMBNAIL_APPROVAL or (
                 parsed.version is not None and parsed.version != int(video["thumbnail_version"])
             ):
-                bot.answer_callback(cb_id, "Stale thumbnail button")
+                ack("Stale thumbnail button")
                 return "stale"
-            bot.answer_callback(cb_id, "Regenerating thumbnail...")
+            ack("Regenerating thumbnail...")
             if video.get("telegram_thumb_msg_id"):
                 bot.clear_buttons(int(video["telegram_thumb_msg_id"]))
             repo.transition(video["id"], VideoState.GENERATING_THUMBNAIL)
@@ -181,9 +187,9 @@ def handle_telegram_update(
 
         if parsed.action == "video_approve":
             if st != VideoState.WAITING_FOR_VIDEO_APPROVAL:
-                bot.answer_callback(cb_id, "Video is not awaiting approval")
+                ack("Video is not awaiting approval")
                 return "stale"
-            bot.answer_callback(cb_id, "Choose visibility: Public, Scheduled, or Unlisted")
+            ack("Choose visibility: Public, Scheduled, or Unlisted")
             if video.get("telegram_video_msg_id"):
                 bot.clear_buttons(int(video["telegram_video_msg_id"]))
             updated = repo.transition(video["id"], VideoState.WAITING_FOR_VISIBILITY)
@@ -193,7 +199,7 @@ def handle_telegram_update(
         if parsed.action == "publish_mode":
             mode = (parsed.value or "").lower()
             if st != VideoState.WAITING_FOR_VISIBILITY or mode not in {"public", "scheduled", "unlisted"}:
-                bot.answer_callback(cb_id, "Video is not awaiting visibility selection")
+                ack("Video is not awaiting visibility selection")
                 return "stale"
             src = Path(video["original_path"])
             try:
@@ -202,7 +208,7 @@ def handle_telegram_update(
                 else:
                     accepted_path = src
             except OSError as exc:
-                bot.answer_callback(cb_id, "Move to Accepted folder failed")
+                ack("Move to Accepted folder failed")
                 bot.send_message(f"Could not move {video['filename']} to Accepted folder: {exc}")
                 return f"error:{video['id']}"
             if video.get("telegram_visibility_msg_id"):
@@ -210,7 +216,7 @@ def handle_telegram_update(
             if mode in {"public", "unlisted"}:
                 repo.release_schedule_slot(video["id"])
             label = {"public": "Public (Now)", "scheduled": "Scheduled", "unlisted": "Unlisted (Now)"}[mode]
-            bot.answer_callback(cb_id, f"Selected {label}! Moved to Accepted folder & queued...")
+            ack(f"Selected {label}! Moved to Accepted folder & queued...")
             repo.record_approval(video["id"], "visibility", mode, str(chat_id), cb.get("data"))
             repo.transition(
                 video["id"],
@@ -223,9 +229,9 @@ def handle_telegram_update(
 
         if parsed.action == "reschedule":
             if st not in {VideoState.WAITING_FOR_VIDEO_APPROVAL, VideoState.WAITING_FOR_VISIBILITY}:
-                bot.answer_callback(cb_id, "Not awaiting schedule")
+                ack("Not awaiting schedule")
                 return "stale"
-            bot.answer_callback(cb_id, "Reply with YYYY-MM-DD [HH:MM]")
+            ack("Reply with YYYY-MM-DD [HH:MM]")
             if st == VideoState.WAITING_FOR_VIDEO_APPROVAL and video.get("telegram_video_msg_id"):
                 bot.clear_buttons(int(video["telegram_video_msg_id"]))
             if st == VideoState.WAITING_FOR_VISIBILITY and video.get("telegram_visibility_msg_id"):
@@ -244,9 +250,9 @@ def handle_telegram_update(
                 VideoState.WAITING_FOR_CUSTOM_SCHEDULE,
                 VideoState.WAITING_FOR_VISIBILITY,
             }:
-                bot.answer_callback(cb_id, "Already finalized")
+                ack("Already finalized")
                 return "stale"
-            bot.answer_callback(cb_id, "Denied")
+            ack("Denied")
             for msg_col in ("telegram_thumb_msg_id", "telegram_video_msg_id", "telegram_visibility_msg_id"):
                 if video.get(msg_col):
                     bot.clear_buttons(int(video[msg_col]))

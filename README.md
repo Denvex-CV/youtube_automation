@@ -59,9 +59,10 @@ A local Windows-based YouTube publishing pipeline with SQLite state persistence,
   - Enforces YouTube title length (`1..100` characters), minimum description length (`>= 40` characters), and tag byte/character limits (`<= 480` characters).
   - Strips `MM:SS` chapter timestamps from Shorts descriptions.
   - Validates YouTube category IDs and ISO language codes.
-- **Telegram Multi-Step Approval (`app/telegram/`):**
+- **Telegram Fast Poller & Multi-Step Approval (`dotnet/TelegramFastPoller/`, `app/telegram/`):**
+  - Compiled C# `.NET 10` HTTP/2 `TelegramFastPoller` runs long-polling and multiplexed RPCs on persistent connections (~193 ms pooled vs ~1,075 ms fresh TLS) and acknowledges button callbacks immediately in parallel, decoupled from FFmpeg scanning and YouTube uploads in `run` mode (with automatic Python `http.client` keep-alive fallback if `.NET` is unavailable).
   - Restricts all commands and callback buttons to the single authorized `TELEGRAM_CHAT_ID`.
-  - Deduplicates callback query IDs and rejects stale versioned buttons.
+  - Deduplicates callback query IDs, honors pre-acknowledged `_pre_answered` updates, and rejects stale versioned buttons.
   - Supports **Step 1 (Thumbnail Approval)**, **Step 2 (Video & Date Approval)**, and **Step 2b (Visibility Selection: Public, Scheduled, or Unlisted)**.
 - **Scheduling (`app/scheduling/scheduler.py`):**
   - Defaults to `21:00` (`Asia/Kolkata`) tonight if before 9:00 PM, or tomorrow at 9:00 PM otherwise.
@@ -112,6 +113,7 @@ flowchart TD
   - A **Telegram Bot Token** (from `@BotFather`) and your authorized **Telegram Chat ID**.
   - A **Google Cloud OAuth 2.0 Desktop Client** (`YT_CLIENT_ID`, `YT_CLIENT_SECRET`) with **YouTube Data API v3** enabled, plus a generated OAuth token JSON file containing a `refresh_token`.
 - **Optional Integrations:**
+  - `.NET 10 SDK` (`dotnet`) — builds `dotnet/TelegramFastPoller/` for fast HTTP/2 Telegram polling and callback acknowledgments (falls back automatically to Python keep-alive HTTP if absent).
   - `video-use` skill directory (`VIDEO_USE_DIR`) for `helpers/timeline_view.py` (falls back to FFmpeg automatically if absent).
 
 ---
@@ -233,7 +235,7 @@ All approvals are restricted to `TELEGRAM_CHAT_ID`:
 - State is stored in `data/automation.db` (SQLite WAL mode) with SQL migrations in `app/database/migrations/`.
 - **State Machine:** Enforces valid transitions across 17 states (`DISCOVERED` through `WAITING_FOR_VISIBILITY`, `APPROVED`, `SCHEDULED`, `DENIED`, `FAILED`, `RECOVERY_REQUIRED`).
 - **Startup Recovery (`app/recovery/recovery_manager.py`):**
-  - Videos interrupted during `WAITING_FOR_FILE_STABILITY`, `INSPECTING`, `GENERATING_METADATA`, or `GENERATING_THUMBNAIL` reset to `DISCOVERED`.
+  - Videos interrupted during `WAITING_FOR_FILE_STABILITY`, `INSPECTING`, or `GENERATING_THUMBNAIL` reset to `DISCOVERED` (and `GENERATING_METADATA` is preserved across CLI invocations so `scan` → `submit-metadata` never resets).
   - Videos interrupted during `UPLOADING`, `UPLOAD_PROCESSING`, or `SETTING_THUMBNAIL` move to `SETTING_THUMBNAIL` if `youtube_video_id` is already recorded (avoiding duplicate uploads), or `RECOVERY_REQUIRED` otherwise.
 - *Note:* Resumable upload reconciliation covers cases where `youtube_video_id` was persisted before interruption; if a network drop happens after YouTube creates the video but before the client receives the response, manual inspection in YouTube Studio may still be required.
 
@@ -247,8 +249,8 @@ Run the automated test suite:
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
-- **Unit tests (`tests/test_unit.py`):** Cover path traversal checks, SHA-256 deduplication, video classification, metadata validation, thumbnail black-frame rejection and `1280x720` validation, `Asia/Kolkata` scheduling and custom date conflicts, state transition guards, and callback deduplication.
-- **Integration & failure tests (`tests/test_integration_and_failure.py`):** Generate a real `.mp4` via `ffmpeg`, run the scan/inspect/metadata/thumbnail pipeline, exercise the 2-step Telegram approval flow with a **mocked** `TelegramBot`, verify safe file archiving, and simulate startup crash recovery.
+- **Unit tests (`tests/test_unit.py`):** Cover path traversal checks, SHA-256 deduplication, video classification, metadata validation, thumbnail black-frame rejection and `1280x720` validation, `Asia/Kolkata` scheduling and custom date conflicts, state transition guards, callback deduplication, keep-alive/bridge `TelegramBot` pooling, `resumable_upload` visibility payloads, 5-folder `.env` loading/conflicts, and `setup.bat` updates.
+- **Integration & failure tests (`tests/test_integration_and_failure.py`):** Generate a real `.mp4` via `ffmpeg`, run the scan/inspect/metadata/thumbnail pipeline, exercise the multi-step Telegram approval & visibility flow (plus `_pre_answered` C# bridge fast-ack & JSON-line protocol) with a **mocked** `TelegramBot`, verify `RAW_DIR -> ACCEPTED_DIR -> SCHEDULED_DIR` and `DENIED_DIR` archiving, and simulate startup crash recovery.
 - **Limitations:** Automated tests do not hit live Telegram or YouTube APIs. Live YouTube upload and `thumbnails.set` behavior should be verified privately on an authorized channel before relying on unattended scheduling.
 
 ---
@@ -285,3 +287,4 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting and security scope de
 - [Pillow](https://python-pillow.org/) — Image processing and thumbnail generation/validation.
 - [pytest](https://docs.pytest.org/) — Automated test runner.
 - [Telegram Bot API](https://core.telegram.org/bots/api) & [YouTube Data API v3](https://developers.google.com/youtube/v3) — Approval interface and scheduled publishing.
+- [.NET 10 (`dotnet/TelegramFastPoller/`)](https://dotnet.microsoft.com/) — Optional HTTP/2 persistent Telegram poller and RPC bridge.

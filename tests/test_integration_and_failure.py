@@ -291,3 +291,62 @@ def test_startup_recovery_preserves_generating_metadata_and_rescans_discovered(t
 
     rescanned = scan_raw_folder(cfg, repo, stability_seconds=0.05)
     assert any(r["id"] == "v_insp" and r["state"] == VideoState.INSPECTING.value for r in rescanned)
+
+
+def test_csharp_fast_bridge_protocol_and_pre_answered_callback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import shutil
+    import sys
+    from app.telegram.fast_bridge import CSharpTelegramBridge, find_or_build_poller
+
+    # 1. Verify compiled Release C# TelegramFastPoller exists (when dotnet is available)
+    repo_root = Path(__file__).resolve().parent.parent
+    if shutil.which("dotnet"):
+        poller_cmd = find_or_build_poller(repo_root)
+        assert poller_cmd is not None and Path(poller_cmd[-1]).exists()
+
+    # 2. Test CSharpTelegramBridge JSON-line protocol with a lightweight echo bridge process
+    stub = tmp_path / "fake_bridge.py"
+    stub.write_text(
+        "import json, sys\n"
+        "print(json.dumps({'type':'ready','bot':'fast_test'}), flush=True)\n"
+        "print(json.dumps({'type':'update','update':{'update_id':9,'_pre_answered':True,'callback_query':{'id':'c99','data':'thumb_approve:v_fast:v1','message':{'chat':{'id':'12345'}}}}}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'quit': break\n"
+        "    print(json.dumps({'type':'rpc','id':msg['id'],'ok':True,'result':{'message_id':555}}), flush=True)\n",
+        encoding="utf-8",
+    )
+    bridge = CSharpTelegramBridge([sys.executable, str(stub)], "tok", "12345")
+    try:
+        assert bridge.ready_info.get("bot") == "fast_test"
+        updates = bridge.drain_updates(wait_seconds=2.0)
+        assert len(updates) == 1 and updates[0]["_pre_answered"] is True
+
+        # Handle _pre_answered update: skips duplicate answer_callback, routes send_message via bridge
+        monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW"))
+        monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Thumbs"))
+        monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Sched"))
+        monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+        monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+        cfg = load_config(tmp_path)
+        cfg.ensure_dirs()
+        repo = Repository(cfg.db_path)
+        repo.create_video("v_fast", str(cfg.raw_dir / "f.mp4"), "f.mp4", 10, 1, "hf")
+        repo.transition("v_fast", VideoState.WAITING_FOR_FILE_STABILITY)
+        repo.transition("v_fast", VideoState.INSPECTING)
+        repo.transition("v_fast", VideoState.GENERATING_METADATA)
+        repo.transition(
+            "v_fast",
+            VideoState.GENERATING_THUMBNAIL,
+            metadata_json={"title": "Fast Video", "description": "Desc", "tags": ["t"], "category_id": "22", "language": "en"},
+        )
+        repo.transition("v_fast", VideoState.WAITING_FOR_THUMBNAIL_APPROVAL, thumbnail_version=1)
+
+        bot = TelegramBot("tok", "12345", bridge=bridge)
+        bot.answer_callback = MagicMock()
+        res = handle_telegram_update(updates[0], bot, repo, cfg)
+        assert res == "thumb_approved:v_fast"
+        bot.answer_callback.assert_not_called()
+        assert repo.get_video("v_fast")["state"] == VideoState.WAITING_FOR_VIDEO_APPROVAL.value
+    finally:
+        bridge.close()

@@ -69,8 +69,9 @@ Ask the user for the five Windows folder paths (do not hardcode personal drive l
 ## 3. Verify Local Prerequisites & Tests
 
 1. Check that `ffmpeg` and `ffprobe` are available on `PATH`. If either is missing, inform the user how to install FFmpeg and add it to `PATH` before running video inspection.
-2. Check optional `VIDEO_USE_DIR` if the user has a `video-use` skill installed (if absent, confirm the app uses its built-in FFmpeg filmstrip/frame fallback).
-3. Run:
+2. Check whether `dotnet` is installed; if so and `dotnet\TelegramFastPoller\TelegramFastPoller.csproj` exists, build the C# HTTP/2 Telegram fast poller (`dotnet build "dotnet\TelegramFastPoller\TelegramFastPoller.csproj" -c Release --nologo -v q`) for fast callback responses (otherwise note Python keep-alive fallback).
+3. Check optional `VIDEO_USE_DIR` if the user has a `video-use` skill installed (if absent, confirm the app uses its built-in FFmpeg filmstrip/frame fallback).
+4. Run:
    ```powershell
    .\.venv\Scripts\python.exe -m app.main status
    .\.venv\Scripts\python.exe -m pytest -v
