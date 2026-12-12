@@ -255,3 +255,39 @@ def test_custom_date_opens_visibility_popup_and_supports_public_and_unlisted(
         moved = Path(rec["original_path"])
         assert moved.parent == cfg.accepted_dir
         assert moved.exists() and not raw_vid.exists()
+
+
+def test_startup_recovery_preserves_generating_metadata_and_rescans_discovered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW Videos"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Raw Thumbnails"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+
+    # 1. Video waiting in GENERATING_METADATA must NOT be reset by startup recovery
+    vid_meta = cfg.raw_dir / "awaiting_meta.mp4"
+    make_test_video(vid_meta)
+    repo.create_video("v_meta", str(vid_meta), vid_meta.name, vid_meta.stat().st_size, 1, "h_meta")
+    repo.transition("v_meta", VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition("v_meta", VideoState.INSPECTING)
+    repo.transition("v_meta", VideoState.GENERATING_METADATA)
+
+    # 2. Video interrupted mid-INSPECTING recovers to DISCOVERED and is picked up by scan_raw_folder
+    vid_insp = cfg.raw_dir / "interrupted_inspect.mp4"
+    make_test_video(vid_insp)
+    repo.create_video("v_insp", str(vid_insp), vid_insp.name, vid_insp.stat().st_size, 1, "h_insp")
+    repo.transition("v_insp", VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition("v_insp", VideoState.INSPECTING)
+
+    recovered = run_startup_recovery(repo)
+    assert "v_meta" not in recovered
+    assert repo.get_video("v_meta")["state"] == VideoState.GENERATING_METADATA.value
+    assert "v_insp" in recovered
+    assert repo.get_video("v_insp")["state"] == VideoState.DISCOVERED.value
+
+    rescanned = scan_raw_folder(cfg, repo, stability_seconds=0.05)
+    assert any(r["id"] == "v_insp" and r["state"] == VideoState.INSPECTING.value for r in rescanned)

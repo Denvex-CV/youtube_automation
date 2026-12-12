@@ -229,7 +229,6 @@ class Repository:
                 if st in {
                     VideoState.WAITING_FOR_FILE_STABILITY,
                     VideoState.INSPECTING,
-                    VideoState.GENERATING_METADATA,
                     VideoState.GENERATING_THUMBNAIL,
                 }:
                     conn.execute(

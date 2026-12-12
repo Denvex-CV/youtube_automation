@@ -231,9 +231,10 @@ def main() -> int:
     logger = setup_logging(cfg.logs_dir)
     repo = Repository(cfg.db_path)
 
-    recovered = run_startup_recovery(repo)
-    if recovered:
-        logger.info("Recovered interrupted videos: %s", recovered)
+    if args.cmd in {"scan", "upload-approved", "run"}:
+        recovered = run_startup_recovery(repo)
+        if recovered:
+            logger.info("Recovered interrupted videos: %s", recovered)
 
     if args.cmd == "status":
         all_v = repo.list_videos()

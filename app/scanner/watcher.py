@@ -28,7 +28,7 @@ def scan_raw_folder(cfg: AppConfig, repo: Repository, stability_seconds: float |
 
     for path in candidates:
         existing_path = repo.get_by_path(str(path))
-        if existing_path and existing_path["state"] not in {VideoState.FAILED.value}:
+        if existing_path and existing_path["state"] not in {VideoState.FAILED.value, VideoState.DISCOVERED.value}:
             continue
 
         if not wait_for_file_stability(path, stability_seconds=wait_sec, poll_interval=0.5):
