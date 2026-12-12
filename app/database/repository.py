@@ -208,6 +208,11 @@ class Repository:
             )
             return True
 
+    def release_schedule_slot(self, video_id: str) -> None:
+        """Releases any reserved schedule slot for video_id (e.g. for immediate Public/Unlisted or Deny)."""
+        with self.transaction() as conn:
+            conn.execute("DELETE FROM schedule_slots WHERE video_id = ?", (video_id,))
+
     def get_reserved_slots(self) -> set[str]:
         with self.connect() as conn:
             rows = conn.execute("SELECT slot_key FROM schedule_slots").fetchall()

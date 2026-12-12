@@ -124,6 +124,7 @@ def upload_and_schedule_ready(cfg: AppConfig, repo: Repository, logger: logging.
                 raise ValueError("Video SHA-256 changed before upload; aborting")
 
             yt_id = video.get("youtube_video_id")
+            mode = (video.get("publish_mode") or "scheduled").lower()
             if st == VideoState.APPROVED:
                 repo.transition(vid, VideoState.UPLOADING)
                 meta = json.loads(video["metadata_json"])
@@ -131,7 +132,8 @@ def upload_and_schedule_ready(cfg: AppConfig, repo: Repository, logger: logging.
                     access_token=token,
                     file_path=src_path,
                     metadata=meta,
-                    publish_at_iso=video["scheduled_at_iso"],
+                    publish_at_iso=video.get("scheduled_at_iso"),
+                    publish_mode=mode,
                     session_uri=video.get("upload_session_uri"),
                     bytes_sent=int(video.get("upload_bytes_sent") or 0),
                     on_progress=lambda uri, sent: repo.update_fields(vid, upload_session_uri=uri, upload_bytes_sent=sent),
@@ -146,12 +148,24 @@ def upload_and_schedule_ready(cfg: AppConfig, repo: Repository, logger: logging.
             archived = safe_move_file(src_path, cfg.scheduled_dir)
             repo.transition(vid, VideoState.SCHEDULED, archived_path=str(archived))
             meta = json.loads(video["metadata_json"])
-            logger.info("Scheduled %s as YouTube video %s", vid, yt_id)
+            logger.info("Uploaded %s (%s) as YouTube video %s", vid, mode, yt_id)
             if bot:
+                if mode == "public":
+                    header = "Uploaded & published (Public) on YouTube!"
+                    vis_line = "Visibility: Public (Published immediately)"
+                elif mode == "unlisted":
+                    header = "Uploaded as Unlisted on YouTube!"
+                    vis_line = "Visibility: Unlisted"
+                else:
+                    header = "Uploaded & scheduled on YouTube!"
+                    vis_line = (
+                        f"Visibility: Scheduled\n"
+                        f"Scheduled: {video['scheduled_date']} {video['scheduled_time']} ({cfg.timezone})"
+                    )
                 bot.send_message(
-                    f"Uploaded & scheduled on YouTube!\n"
+                    f"{header}\n"
                     f"Title: {meta['title']}\n"
-                    f"Scheduled: {video['scheduled_date']} {video['scheduled_time']} ({cfg.timezone})\n"
+                    f"{vis_line}\n"
                     f"Video ID: {yt_id}\n"
                     f"Thumbnail: Verified\n"
                     f"YT Studio: https://studio.youtube.com/video/{yt_id}/edit"
@@ -164,6 +178,31 @@ def upload_and_schedule_ready(cfg: AppConfig, repo: Repository, logger: logging.
                 bot.send_message(f"Upload failed for {video['filename']} ({target_state.value}): {str(exc)[:250]}")
 
 
+def poll_telegram_once(
+    cfg: AppConfig,
+    repo: Repository,
+    logger: logging.Logger,
+    timeout: int = 0,
+) -> int:
+    if not cfg.telegram_bot_token or not cfg.telegram_chat_id:
+        return 0
+    bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id)
+    offset_file = cfg.data_dir / "tg_offset.txt"
+    offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
+    ext_slots: set[str] = set()
+    try:
+        tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
+        ext_slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
+    except Exception:
+        pass
+    updates = bot.get_updates(offset=offset, timeout=timeout)
+    for u in updates:
+        offset = max(offset, int(u["update_id"]) + 1)
+        handle_telegram_update(u, bot, repo, cfg, external_slots=ext_slots)
+    offset_file.write_text(str(offset), encoding="utf-8")
+    return len(updates)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="yt-automation", description="Local YouTube Automation Engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -172,6 +211,7 @@ def main() -> int:
     sub.add_parser("status")
     sub.add_parser("failed")
     sub.add_parser("upload-approved")
+    sub.add_parser("poll-telegram")
 
     p_meta = sub.add_parser("submit-metadata")
     p_meta.add_argument("video_id")
@@ -255,6 +295,14 @@ def main() -> int:
 
     if args.cmd == "upload-approved":
         upload_and_schedule_ready(cfg, repo, logger)
+        return 0
+
+    if args.cmd == "poll-telegram":
+        try:
+            count = poll_telegram_once(cfg, repo, logger, timeout=0)
+            logger.info("Processed %d Telegram update(s).", count)
+        except Exception as exc:
+            logger.warning("Telegram poll skipped/failed: %s", exc)
         return 0
 
     if args.cmd == "run":

@@ -69,6 +69,41 @@ def send_video_step(bot: TelegramBot, repo: Repository, video: dict[str, Any]) -
     repo.update_fields(vid, telegram_video_msg_id=msg.get("message_id"))
 
 
+def send_visibility_step(
+    bot: TelegramBot,
+    repo: Repository,
+    video: dict[str, Any],
+    tz_name: str = "Asia/Kolkata",
+) -> None:
+    vid = video["id"]
+    meta = json.loads(video["metadata_json"])
+    slot_str = f"{video.get('scheduled_date')} {video.get('scheduled_time')} {tz_name}"
+    text = (
+        f"Step 2b — Choose YouTube Visibility\n\n"
+        f"Title: {meta['title']}\n"
+        f"Selected Date: {slot_str}\n\n"
+        f"Choose how this video should be published:\n"
+        f"- Public (Now): Publish publicly immediately\n"
+        f"- Scheduled: Keep private until {slot_str}, then publish Public\n"
+        f"- Unlisted (Now): Upload as Unlisted immediately"
+    )
+    markup = {
+        "inline_keyboard": [
+            [
+                {"text": "PUBLIC (Now)", "callback_data": f"publish_mode:{vid}:public"},
+                {"text": "SCHEDULED", "callback_data": f"publish_mode:{vid}:scheduled"},
+                {"text": "UNLISTED (Now)", "callback_data": f"publish_mode:{vid}:unlisted"},
+            ],
+            [
+                {"text": "CHANGE DATE", "callback_data": f"reschedule:{vid}"},
+                {"text": "DENY", "callback_data": f"deny:{vid}"},
+            ],
+        ]
+    }
+    msg = bot.send_message(text, reply_markup=markup)
+    repo.update_fields(vid, telegram_visibility_msg_id=msg.get("message_id"))
+
+
 def handle_telegram_update(
     update: dict[str, Any],
     bot: TelegramBot,
@@ -148,6 +183,18 @@ def handle_telegram_update(
             if st != VideoState.WAITING_FOR_VIDEO_APPROVAL:
                 bot.answer_callback(cb_id, "Video is not awaiting approval")
                 return "stale"
+            bot.answer_callback(cb_id, "Choose visibility: Public, Scheduled, or Unlisted")
+            if video.get("telegram_video_msg_id"):
+                bot.clear_buttons(int(video["telegram_video_msg_id"]))
+            updated = repo.transition(video["id"], VideoState.WAITING_FOR_VISIBILITY)
+            send_visibility_step(bot, repo, updated, cfg.timezone)
+            return f"awaiting_visibility:{video['id']}"
+
+        if parsed.action == "publish_mode":
+            mode = (parsed.value or "").lower()
+            if st != VideoState.WAITING_FOR_VISIBILITY or mode not in {"public", "scheduled", "unlisted"}:
+                bot.answer_callback(cb_id, "Video is not awaiting visibility selection")
+                return "stale"
             src = Path(video["original_path"])
             try:
                 if src.exists() and src.parent.resolve() != cfg.accepted_dir.resolve():
@@ -158,25 +205,35 @@ def handle_telegram_update(
                 bot.answer_callback(cb_id, "Move to Accepted folder failed")
                 bot.send_message(f"Could not move {video['filename']} to Accepted folder: {exc}")
                 return f"error:{video['id']}"
-            bot.answer_callback(cb_id, "Approved! Moved to Accepted folder & queued for upload...")
-            repo.record_approval(video["id"], "video", "approve", str(chat_id), cb.get("data"))
+            if video.get("telegram_visibility_msg_id"):
+                bot.clear_buttons(int(video["telegram_visibility_msg_id"]))
+            if mode in {"public", "unlisted"}:
+                repo.release_schedule_slot(video["id"])
+            label = {"public": "Public (Now)", "scheduled": "Scheduled", "unlisted": "Unlisted (Now)"}[mode]
+            bot.answer_callback(cb_id, f"Selected {label}! Moved to Accepted folder & queued...")
+            repo.record_approval(video["id"], "visibility", mode, str(chat_id), cb.get("data"))
             repo.transition(
                 video["id"],
                 VideoState.APPROVED,
                 video_approved=1,
+                publish_mode=mode,
                 original_path=str(accepted_path),
             )
-            return f"video_approved:{video['id']}"
+            return f"video_approved:{video['id']}:{mode}"
 
         if parsed.action == "reschedule":
-            if st != VideoState.WAITING_FOR_VIDEO_APPROVAL:
+            if st not in {VideoState.WAITING_FOR_VIDEO_APPROVAL, VideoState.WAITING_FOR_VISIBILITY}:
                 bot.answer_callback(cb_id, "Not awaiting schedule")
                 return "stale"
             bot.answer_callback(cb_id, "Reply with YYYY-MM-DD [HH:MM]")
+            if st == VideoState.WAITING_FOR_VIDEO_APPROVAL and video.get("telegram_video_msg_id"):
+                bot.clear_buttons(int(video["telegram_video_msg_id"]))
+            if st == VideoState.WAITING_FOR_VISIBILITY and video.get("telegram_visibility_msg_id"):
+                bot.clear_buttons(int(video["telegram_visibility_msg_id"]))
             repo.transition(video["id"], VideoState.WAITING_FOR_CUSTOM_SCHEDULE)
             bot.send_message(
                 f"Send the custom schedule date (and optional time) for {video['filename']}:\n"
-                f"Examples:\n- 2026-12-20 (defaults to 9:00 PM Asia/Kolkata)\n- 2026-12-20 18:30"
+                f"Examples:\n- 2026-12-20 (defaults to 9:00 PM {cfg.timezone})\n- 2026-12-20 18:30"
             )
             return f"reschedule:{video['id']}"
 
@@ -185,10 +242,15 @@ def handle_telegram_update(
                 VideoState.WAITING_FOR_THUMBNAIL_APPROVAL,
                 VideoState.WAITING_FOR_VIDEO_APPROVAL,
                 VideoState.WAITING_FOR_CUSTOM_SCHEDULE,
+                VideoState.WAITING_FOR_VISIBILITY,
             }:
                 bot.answer_callback(cb_id, "Already finalized")
                 return "stale"
             bot.answer_callback(cb_id, "Denied")
+            for msg_col in ("telegram_thumb_msg_id", "telegram_video_msg_id", "telegram_visibility_msg_id"):
+                if video.get(msg_col):
+                    bot.clear_buttons(int(video[msg_col]))
+            repo.release_schedule_slot(video["id"])
             repo.record_approval(video["id"], st.value, "deny", str(chat_id), cb.get("data"))
             src = Path(video["original_path"])
             dst = safe_move_file(src, cfg.denied_dir) if src.exists() else None
@@ -214,13 +276,13 @@ def handle_telegram_update(
             iso = reserve_or_raise(repo, target["id"], d_str, t_str, dt, external_slots)
             updated = repo.transition(
                 target["id"],
-                VideoState.WAITING_FOR_VIDEO_APPROVAL,
+                VideoState.WAITING_FOR_VISIBILITY,
                 scheduled_date=d_str,
                 scheduled_time=t_str,
                 scheduled_at_iso=iso,
                 schedule_manual=1,
             )
-            send_video_step(bot, repo, updated)
+            send_visibility_step(bot, repo, updated, cfg.timezone)
             return f"custom_schedule:{target['id']}"
         except (InvalidScheduleError, ScheduleConflictError) as exc:
             bot.send_message(f"Invalid schedule: {exc}\nPlease reply with a future YYYY-MM-DD [HH:MM] slot.")

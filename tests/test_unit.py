@@ -124,9 +124,66 @@ def test_state_machine_rejects_illegal_transitions(tmp_path: Path) -> None:
 def test_callback_parser_and_deduplication(tmp_path: Path) -> None:
     parsed = parse_callback_data("thumb_approve:abc123:v2")
     assert parsed and parsed.action == "thumb_approve" and parsed.video_id == "abc123" and parsed.version == 2
+    vis_parsed = parse_callback_data("publish_mode:abc123:unlisted")
+    assert vis_parsed and vis_parsed.action == "publish_mode" and vis_parsed.video_id == "abc123" and vis_parsed.value == "unlisted"
     repo = Repository(tmp_path / "test.db")
     assert repo.mark_callback_processed("cb1") is True
     assert repo.mark_callback_processed("cb1") is False
+
+
+def test_resumable_upload_visibility_modes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    import urllib.request
+    from app.youtube.uploader import resumable_upload
+
+    vid_file = tmp_path / "sample.mp4"
+    vid_file.write_bytes(b"0" * 128)
+    meta = {
+        "title": "Test Video",
+        "description": "Full description here",
+        "tags": ["test"],
+        "category_id": "22",
+        "language": "en",
+        "made_for_kids": False,
+        "ai_disclosure": False,
+    }
+    captured_statuses: list[dict] = []
+
+    class FakeResp:
+        def __init__(self, body: bytes, headers: dict[str, str] | None = None):
+            self._body = body
+            self.headers = headers or {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._body
+
+    def fake_urlopen(req, timeout=30):
+        if req.get_method() == "POST":
+            payload = json.loads(req.data.decode("utf-8"))
+            captured_statuses.append(payload["status"])
+            return FakeResp(b"{}", {"Location": "https://upload.example/session1"})
+        return FakeResp(json.dumps({"id": "yt_123"}).encode("utf-8"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    assert resumable_upload("tok", vid_file, meta, publish_at_iso="2026-12-20T21:00:00+05:30", publish_mode="scheduled") == "yt_123"
+    assert resumable_upload("tok", vid_file, meta, publish_at_iso="2026-12-20T21:00:00+05:30", publish_mode="public") == "yt_123"
+    assert resumable_upload("tok", vid_file, meta, publish_at_iso="2026-12-20T21:00:00+05:30", publish_mode="unlisted") == "yt_123"
+
+    assert captured_statuses[0]["privacyStatus"] == "private"
+    assert captured_statuses[0]["publishAt"] == "2026-12-20T21:00:00+05:30"
+
+    assert captured_statuses[1]["privacyStatus"] == "public"
+    assert "publishAt" not in captured_statuses[1]
+
+    assert captured_statuses[2]["privacyStatus"] == "unlisted"
+    assert "publishAt" not in captured_statuses[2]
 
 
 def test_config_loads_five_folders_with_spaces_and_detects_conflicts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

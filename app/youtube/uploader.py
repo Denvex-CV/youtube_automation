@@ -60,12 +60,13 @@ def resumable_upload(
     access_token: str,
     file_path: Path,
     metadata: dict[str, Any],
-    publish_at_iso: str,
+    publish_at_iso: str | None = None,
     session_uri: str | None = None,
     bytes_sent: int = 0,
     chunk_size: int = 4 * 1024 * 1024,
     max_retries: int = 4,
     on_progress: Callable[[str, int], None] | None = None,
+    publish_mode: str = "scheduled",
 ) -> str:
     """Performs chunked resumable upload with exponential backoff and progress persistence."""
     if not file_path.exists():
@@ -74,7 +75,27 @@ def resumable_upload(
     if total_size <= 0:
         raise ValueError("Video file is empty")
 
+    mode = (publish_mode or "scheduled").lower()
+    if mode not in {"public", "scheduled", "unlisted"}:
+        raise ValueError(f"Unsupported publish_mode: {publish_mode}")
+    if mode == "scheduled" and not publish_at_iso:
+        raise ValueError("Scheduled upload requires a future publish_at_iso timestamp")
+
     if not session_uri:
+        status_body: dict[str, Any] = {
+            "selfDeclaredMadeForKids": bool(metadata.get("made_for_kids", False)),
+            "embeddable": True,
+            "license": "youtube",
+            "publicStatsViewable": True,
+        }
+        if mode == "scheduled":
+            status_body["privacyStatus"] = "private"
+            status_body["publishAt"] = publish_at_iso
+        elif mode == "public":
+            status_body["privacyStatus"] = "public"
+        elif mode == "unlisted":
+            status_body["privacyStatus"] = "unlisted"
+
         body: dict[str, Any] = {
             "snippet": {
                 "title": metadata["title"][:100],
@@ -84,14 +105,7 @@ def resumable_upload(
                 "defaultLanguage": metadata.get("language", "en"),
                 "defaultAudioLanguage": metadata.get("description_language", metadata.get("language", "en")),
             },
-            "status": {
-                "privacyStatus": "private",
-                "publishAt": publish_at_iso,
-                "selfDeclaredMadeForKids": bool(metadata.get("made_for_kids", False)),
-                "embeddable": True,
-                "license": "youtube",
-                "publicStatsViewable": True,
-            },
+            "status": status_body,
         }
         if metadata.get("ai_disclosure"):
             body["status"]["containsSyntheticMedia"] = True

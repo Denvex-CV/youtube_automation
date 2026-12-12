@@ -90,9 +90,12 @@ flowchart TD
     G -- "DENY" --> X["DENIED (moved to DENIED_DIR)"]
     G -- "APPROVE THUMBNAIL" --> H["WAITING_FOR_VIDEO_APPROVAL (Telegram Step 2)"]
     H -- "SCHEDULE FOR OTHER DATE" --> I["WAITING_FOR_CUSTOM_SCHEDULE"]
-    I -- "Valid future YYYY-MM-DD [HH:MM]" --> H
+    I -- "Valid future YYYY-MM-DD [HH:MM]" --> V["WAITING_FOR_VISIBILITY (Public / Scheduled / Unlisted)"]
     H -- "DENY" --> X
-    H -- "APPROVE VIDEO" --> J["APPROVED -> UPLOADING (resumable)"]
+    H -- "APPROVE VIDEO" --> V
+    V -- "CHANGE DATE" --> I
+    V -- "DENY" --> X
+    V -- "PUBLIC / SCHEDULED / UNLISTED" --> J["APPROVED (moved to ACCEPTED_DIR) -> UPLOADING (resumable)"]
     J --> K["SETTING_THUMBNAIL (thumbnails.set)"]
     K --> L["SCHEDULED (moved to SCHEDULED_DIR + YT Studio link)"]
 ```
@@ -177,6 +180,9 @@ Run all commands from the repository root using `.venv\Scripts\python.exe`:
 # Submit validated metadata JSON, generate thumbnail, and send Step 1 to Telegram
 .\.venv\Scripts\python.exe -m app.main submit-metadata <video_id> --json-file data\meta_<video_id>.json
 
+# Process any queued Telegram callbacks once without blocking
+.\.venv\Scripts\python.exe -m app.main poll-telegram
+
 # Upload and schedule all videos in APPROVED / SETTING_THUMBNAIL states
 .\.venv\Scripts\python.exe -m app.main upload-approved
 
@@ -198,9 +204,12 @@ All approvals are restricted to `TELEGRAM_CHAT_ID`:
    - **Buttons:** `APPROVE THUMBNAIL`, `REGENERATE` (rotates to another candidate frame, increments version `vN`, clears old buttons), and `DENY` (moves video to `DENIED_DIR`).
 2. **Step 2 — Video Approval (`WAITING_FOR_VIDEO_APPROVAL`):**
    - Sends Title, Type, Category ID, Language, AI Disclosure status, Tags, Description, and reserved Schedule slot.
-   - **Buttons:** `APPROVE VIDEO` (transitions to `APPROVED` for upload), `DENY` (moves video to `DENIED_DIR`), and `SCHEDULE FOR OTHER DATE`.
+   - **Buttons:** `APPROVE VIDEO` (opens Step 2b visibility selection), `DENY` (moves video to `DENIED_DIR`), and `SCHEDULE FOR OTHER DATE`.
 3. **Custom Schedule (`WAITING_FOR_CUSTOM_SCHEDULE`):**
-   - Prompts for a future `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` (or `H:MM AM/PM`) in `Asia/Kolkata`. If only a date is provided, it defaults to `POST_TIME` (`21:00`).
+   - Prompts for a future `YYYY-MM-DD` or `YYYY-MM-DD HH:MM` (or `H:MM AM/PM`) in `Asia/Kolkata`. If only a date is provided, it defaults to `POST_TIME` (`21:00`). Once accepted, immediately opens Step 2b visibility selection.
+4. **Step 2b — Visibility Selection (`WAITING_FOR_VISIBILITY`):**
+   - Pops up after confirming `APPROVE VIDEO` or selecting a custom schedule date.
+   - **Buttons:** `PUBLIC (Now)` (publishes immediately as Public and frees the date slot), `SCHEDULED` (uploads as `private` with `publishAt` set to the selected date/time), `UNLISTED (Now)` (uploads immediately as Unlisted and frees the date slot), `CHANGE DATE`, and `DENY`. Choosing a visibility mode moves the video into `ACCEPTED_DIR` and marks it `APPROVED`.
 
 ---
 
@@ -214,7 +223,7 @@ All approvals are restricted to `TELEGRAM_CHAT_ID`:
 ## Database and Recovery
 
 - State is stored in `data/automation.db` (SQLite WAL mode) with SQL migrations in `app/database/migrations/`.
-- **State Machine:** Enforces valid transitions across 16 states (`DISCOVERED` through `SCHEDULED`, `DENIED`, `FAILED`, `RECOVERY_REQUIRED`).
+- **State Machine:** Enforces valid transitions across 17 states (`DISCOVERED` through `WAITING_FOR_VISIBILITY`, `APPROVED`, `SCHEDULED`, `DENIED`, `FAILED`, `RECOVERY_REQUIRED`).
 - **Startup Recovery (`app/recovery/recovery_manager.py`):**
   - Videos interrupted during `WAITING_FOR_FILE_STABILITY`, `INSPECTING`, `GENERATING_METADATA`, or `GENERATING_THUMBNAIL` reset to `DISCOVERED`.
   - Videos interrupted during `UPLOADING`, `UPLOAD_PROCESSING`, or `SETTING_THUMBNAIL` move to `SETTING_THUMBNAIL` if `youtube_video_id` is already recorded (avoiding duplicate uploads), or `RECOVERY_REQUIRED` otherwise.

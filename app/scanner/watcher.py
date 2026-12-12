@@ -42,6 +42,8 @@ def scan_raw_folder(cfg: AppConfig, repo: Repository, stability_seconds: float |
             VideoState.UPLOADING.value,
             VideoState.WAITING_FOR_THUMBNAIL_APPROVAL.value,
             VideoState.WAITING_FOR_VIDEO_APPROVAL.value,
+            VideoState.WAITING_FOR_CUSTOM_SCHEDULE.value,
+            VideoState.WAITING_FOR_VISIBILITY.value,
         }:
             continue
 

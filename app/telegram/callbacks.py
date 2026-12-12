@@ -8,6 +8,7 @@ class ParsedCallback:
     action: str
     video_id: str
     version: int | None = None
+    value: str | None = None
 
 
 def parse_callback_data(data: str) -> ParsedCallback | None:
@@ -15,5 +16,6 @@ def parse_callback_data(data: str) -> ParsedCallback | None:
     if len(parts) < 2:
         return None
     action, video_id = parts[0], parts[1]
-    version = int(parts[2][1:]) if len(parts) >= 3 and parts[2].startswith("v") and parts[2][1:].isdigit() else None
-    return ParsedCallback(action=action, video_id=video_id, version=version)
+    raw_extra = parts[2] if len(parts) >= 3 else None
+    version = int(raw_extra[1:]) if raw_extra and raw_extra.startswith("v") and raw_extra[1:].isdigit() else None
+    return ParsedCallback(action=action, video_id=video_id, version=version, value=raw_extra)

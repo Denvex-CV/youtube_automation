@@ -100,10 +100,13 @@ def test_end_to_end_pipeline_with_mocked_telegram_and_recovery(tmp_path: Path, m
     # Duplicate callback rejected
     assert handle_telegram_update({"callback_query": {"id": "c3", "data": f"thumb_approve:{vid}:v2", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == "duplicate"
 
-    # Step 2: Approve Video -> APPROVED (moves file from RAW_DIR to ACCEPTED_DIR)
-    assert handle_telegram_update({"callback_query": {"id": "c4", "data": f"video_approve:{vid}", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"video_approved:{vid}"
+    # Step 2: Approve Video -> WAITING_FOR_VISIBILITY popup -> Select Scheduled -> APPROVED (moves file from RAW_DIR to ACCEPTED_DIR)
+    assert handle_telegram_update({"callback_query": {"id": "c4", "data": f"video_approve:{vid}", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"awaiting_visibility:{vid}"
+    assert repo.get_video(vid)["state"] == VideoState.WAITING_FOR_VISIBILITY.value
+    assert handle_telegram_update({"callback_query": {"id": "c5", "data": f"publish_mode:{vid}:scheduled", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg) == f"video_approved:{vid}:scheduled"
     approved_rec = repo.get_video(vid)
     assert approved_rec["state"] == VideoState.APPROVED.value
+    assert approved_rec["publish_mode"] == "scheduled"
     accepted_vid = Path(approved_rec["original_path"])
     assert accepted_vid.parent == cfg.accepted_dir
     assert accepted_vid.exists() and not raw_vid.exists()
@@ -170,3 +173,85 @@ def test_deny_moves_video_to_denied_dir(tmp_path: Path, monkeypatch: pytest.Monk
     assert not raw_vid.exists()
     assert Path(rec["archived_path"]).parent == cfg.denied_dir
     assert Path(rec["archived_path"]).exists()
+
+
+def test_custom_date_opens_visibility_popup_and_supports_public_and_unlisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW Videos"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Raw Thumbnails"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake-token")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+
+    for idx, mode in enumerate(("unlisted", "public"), start=1):
+        vid = f"v_{mode}"
+        raw_vid = cfg.raw_dir / f"{mode}.mp4"
+        raw_vid.write_bytes(b"dummy-video")
+        repo.create_video(vid, str(raw_vid), raw_vid.name, 11, 1, f"h_{mode}")
+        repo.transition(vid, VideoState.WAITING_FOR_FILE_STABILITY)
+        repo.transition(vid, VideoState.INSPECTING)
+        repo.transition(vid, VideoState.GENERATING_METADATA)
+        repo.transition(
+            vid,
+            VideoState.GENERATING_THUMBNAIL,
+            metadata_json={"title": f"Title {mode}", "description": "Desc", "tags": ["a"], "category_id": "22", "language": "en"},
+        )
+        repo.transition(vid, VideoState.WAITING_FOR_THUMBNAIL_APPROVAL, thumbnail_version=1)
+
+        bot = TelegramBot("fake-token", "12345")
+        bot.answer_callback = MagicMock()
+        bot.clear_buttons = MagicMock()
+        bot.send_message = MagicMock(return_value={"message_id": 200 + idx})
+
+        # Approve thumbnail -> Step 2
+        assert handle_telegram_update(
+            {"callback_query": {"id": f"ta_{idx}", "data": f"thumb_approve:{vid}:v1", "message": {"chat": {"id": "12345"}}}},
+            bot,
+            repo,
+            cfg,
+        ) == f"thumb_approved:{vid}"
+        assert len(repo.get_reserved_slots()) == 1
+
+        # Click SCHEDULE FOR OTHER DATE -> reply with date -> popup opens immediately!
+        assert handle_telegram_update(
+            {"callback_query": {"id": f"rs_{idx}", "data": f"reschedule:{vid}", "message": {"chat": {"id": "12345"}}}},
+            bot,
+            repo,
+            cfg,
+        ) == f"reschedule:{vid}"
+        assert handle_telegram_update(
+            {"message": {"chat": {"id": "12345"}, "text": f"2099-12-2{idx} 18:30"}},
+            bot,
+            repo,
+            cfg,
+        ) == f"custom_schedule:{vid}"
+
+        assert repo.get_video(vid)["state"] == VideoState.WAITING_FOR_VISIBILITY.value
+        last_call = bot.send_message.call_args
+        markup_str = str(last_call.kwargs.get("reply_markup", ""))
+        assert f"publish_mode:{vid}:public" in markup_str
+        assert f"publish_mode:{vid}:scheduled" in markup_str
+        assert f"publish_mode:{vid}:unlisted" in markup_str
+
+        # Choose Unlisted / Public -> frees schedule slot, moves file to ACCEPTED_DIR, stores publish_mode
+        assert handle_telegram_update(
+            {"callback_query": {"id": f"pm_{idx}", "data": f"publish_mode:{vid}:{mode}", "message": {"chat": {"id": "12345"}}}},
+            bot,
+            repo,
+            cfg,
+        ) == f"video_approved:{vid}:{mode}"
+
+        rec = repo.get_video(vid)
+        assert rec["state"] == VideoState.APPROVED.value
+        assert rec["publish_mode"] == mode
+        assert repo.get_reserved_slots() == set()
+        moved = Path(rec["original_path"])
+        assert moved.parent == cfg.accepted_dir
+        assert moved.exists() and not raw_vid.exists()
