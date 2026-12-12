@@ -181,7 +181,8 @@ All configuration is loaded from `.env` via [app/config.py](app/config.py). See 
 Run all commands from the repository root using `.venv\Scripts\python.exe`:
 
 ```powershell
-# Start the continuous scanner, Telegram long-polling, and upload loop
+# Start the continuous scanner, C# HTTP/2 Telegram listener, and upload loop
+# (or double-click start_background.bat)
 .\.venv\Scripts\python.exe -m app.main run
 
 # Scan RAW_DIR once, run inspection, and print videos needing metadata
@@ -192,6 +193,9 @@ Run all commands from the repository root using `.venv\Scripts\python.exe`:
 
 # Process any queued Telegram callbacks once without blocking
 .\.venv\Scripts\python.exe -m app.main poll-telegram
+
+# Stay active listening on Telegram & uploading until all pending videos finish (up to 3600s)
+.\.venv\Scripts\python.exe -m app.main poll-telegram --wait --timeout 3600
 
 # Upload and schedule all videos in APPROVED / SETTING_THUMBNAIL states
 .\.venv\Scripts\python.exe -m app.main upload-approved

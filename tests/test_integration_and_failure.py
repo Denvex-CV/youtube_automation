@@ -350,3 +350,86 @@ def test_csharp_fast_bridge_protocol_and_pre_answered_callback(tmp_path: Path, m
         assert repo.get_video("v_fast")["state"] == VideoState.WAITING_FOR_VIDEO_APPROVAL.value
     finally:
         bridge.close()
+
+
+def test_wait_for_pending_videos_completes_full_approval_and_upload_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sys
+    import app.main as app_main
+
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Thumbs"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setenv("YT_CLIENT_ID", "cid")
+    monkeypatch.setenv("YT_CLIENT_SECRET", "csec")
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+    logger = setup_logging(cfg.logs_dir)
+
+    # 0 pending videos returns immediately
+    assert app_main.wait_for_pending_videos(cfg, repo, logger, timeout_seconds=5.0) == 0
+
+    # Poller lock prevents duplicate poller
+    lock_file = cfg.data_dir / "poller.lock"
+    with app_main.acquire_poller_lock(lock_file) as got1:
+        assert got1 is True
+        with app_main.acquire_poller_lock(lock_file) as got2:
+            assert got2 is False
+
+    # Seed video at WAITING_FOR_THUMBNAIL_APPROVAL + dummy thumbnail
+    from app.scanner.validator import compute_sha256
+
+    raw_vid = cfg.raw_dir / "wait_demo.mp4"
+    raw_vid.write_bytes(b"video-bytes")
+    thumb = cfg.thumb_dir / "v_wait_v1.jpg"
+    thumb.write_bytes(b"thumb-bytes")
+    repo.create_video("v_wait", str(raw_vid), raw_vid.name, raw_vid.stat().st_size, 1, compute_sha256(raw_vid))
+    repo.transition("v_wait", VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition("v_wait", VideoState.INSPECTING)
+    repo.transition("v_wait", VideoState.GENERATING_METADATA)
+    repo.transition(
+        "v_wait",
+        VideoState.GENERATING_THUMBNAIL,
+        metadata_json={"title": "Wait Loop Video", "description": "Desc", "tags": ["t"], "category_id": "22", "language": "en"},
+    )
+    repo.transition("v_wait", VideoState.WAITING_FOR_THUMBNAIL_APPROVAL, thumbnail_path=str(thumb), thumbnail_version=1)
+
+    # Stub C# bridge streams all 3 clicks in sequence while serving RPCs concurrently
+    stub = tmp_path / "wait_bridge.py"
+    stub.write_text(
+        "import json, sys, threading, time\n"
+        "print(json.dumps({'type':'ready','bot':'wait_test'}), flush=True)\n"
+        "def emit_clicks():\n"
+        "    for uid, data in [(1, 'thumb_approve:v_wait:v1'), (2, 'video_approve:v_wait'), (3, 'publish_mode:v_wait:public')]:\n"
+        "        time.sleep(0.1)\n"
+        "        print(json.dumps({'type':'update','update':{'update_id':uid,'_pre_answered':True,'callback_query':{'id':f'cb{uid}','data':data,'message':{'chat':{'id':'12345'}}}}}), flush=True)\n"
+        "threading.Thread(target=emit_clicks, daemon=True).start()\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'quit': break\n"
+        "    print(json.dumps({'type':'rpc','id':msg['id'],'ok':True,'result':{'message_id':88}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app_main, "find_or_build_poller", lambda _root, _log=None: [sys.executable, str(stub)])
+    monkeypatch.setattr(app_main, "get_access_token", lambda *a, **kw: "fake-acc")
+    monkeypatch.setattr(app_main, "list_scheduled_slots_on_youtube", lambda *a, **kw: set())
+    monkeypatch.setattr(app_main, "resumable_upload", lambda *a, **kw: "yt_wait_99")
+    monkeypatch.setattr(app_main, "set_youtube_thumbnail", lambda *a, **kw: None)
+
+    rc = app_main.wait_for_pending_videos(cfg, repo, logger, timeout_seconds=15.0)
+    assert rc == 0
+    rec = repo.get_video("v_wait")
+    assert rec["state"] == VideoState.SCHEDULED.value
+    assert rec["youtube_video_id"] == "yt_wait_99"
+    assert rec["publish_mode"] == "public"
+    assert not raw_vid.exists()
+    assert Path(rec["archived_path"]).parent == cfg.scheduled_dir
+    assert Path(rec["archived_path"]).exists()

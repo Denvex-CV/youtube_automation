@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import logging
+import os
 import signal
 import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from app.ai.metadata import MetadataValidationError, validate_metadata
 from app.ai.thumbnail import generate_thumbnail
@@ -231,6 +233,241 @@ def poll_telegram_once(
         bot.close()
 
 
+WAITABLE_STATES: list[VideoState] = [
+    VideoState.GENERATING_THUMBNAIL,
+    VideoState.WAITING_FOR_THUMBNAIL_APPROVAL,
+    VideoState.WAITING_FOR_VIDEO_APPROVAL,
+    VideoState.WAITING_FOR_CUSTOM_SCHEDULE,
+    VideoState.WAITING_FOR_VISIBILITY,
+    VideoState.APPROVED,
+    VideoState.UPLOADING,
+    VideoState.UPLOAD_PROCESSING,
+    VideoState.SETTING_THUMBNAIL,
+]
+
+
+@contextmanager
+def acquire_poller_lock(lock_path: Path) -> Iterator[bool]:
+    """Acquires an OS non-blocking lock so only one Telegram poller runs at a time."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    f = lock_path.open("a+", encoding="utf-8")
+    locked = False
+    try:
+        f.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+    except OSError:
+        locked = False
+    try:
+        yield locked
+    finally:
+        if locked:
+            try:
+                f.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        f.close()
+
+
+def run_engine_loop(
+    cfg: AppConfig,
+    repo: Repository,
+    logger: logging.Logger,
+    *,
+    enable_scanner: bool = True,
+    wait_until_idle: bool = False,
+    timeout_seconds: float = 0.0,
+) -> int:
+    """Runs Telegram FastPoller + background upload (and optional scanner) until stopped or idle."""
+    offset_file = cfg.data_dir / "tg_offset.txt"
+    offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
+
+    stop_event = threading.Event()
+    upload_wake = threading.Event()
+    upload_active = threading.Event()
+    if repo.list_videos([VideoState.APPROVED, VideoState.SETTING_THUMBNAIL]):
+        upload_active.set()
+        upload_wake.set()
+
+    ext_slots_lock = threading.Lock()
+    ext_slots_cache: set[str] = set()
+
+    def _stop(_sig: int, _frame: Any) -> None:
+        stop_event.set()
+        upload_wake.set()
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+
+    def scanner_worker() -> None:
+        scan_repo = Repository(cfg.db_path)
+        while not stop_event.is_set():
+            try:
+                scan_raw_folder(cfg, scan_repo)
+                process_inspections(cfg, scan_repo, logger)
+            except Exception as exc:
+                logger.error("Scanner worker error: %s", exc)
+            stop_event.wait(2.0)
+
+    def youtube_worker() -> None:
+        yt_repo = Repository(cfg.db_path)
+        last_slot_sync = 0.0
+        while not stop_event.is_set():
+            try:
+                now_ts = time.monotonic()
+                if now_ts - last_slot_sync >= 60.0:
+                    try:
+                        tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
+                        slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
+                        with ext_slots_lock:
+                            ext_slots_cache.clear()
+                            ext_slots_cache.update(slots)
+                    except Exception:
+                        pass
+                    last_slot_sync = now_ts
+                upload_active.set()
+                try:
+                    upload_and_schedule_ready(cfg, yt_repo, logger, bot=bot)
+                finally:
+                    upload_active.clear()
+            except Exception as exc:
+                upload_active.clear()
+                logger.error("YouTube worker error: %s", exc)
+            upload_wake.wait(timeout=10.0)
+            upload_wake.clear()
+
+    bridge: CSharpTelegramBridge | None = None
+    poller_cmd = find_or_build_poller(cfg.root_dir, logger)
+    if poller_cmd:
+        try:
+            bridge = CSharpTelegramBridge(
+                poller_cmd,
+                cfg.telegram_bot_token,
+                cfg.telegram_chat_id,
+                offset=offset,
+                poll_timeout=25,
+                logger=logger,
+            )
+        except Exception as exc:
+            logger.warning("Failed to start C# TelegramFastPoller (using Python keep-alive fallback): %s", exc)
+            bridge = None
+
+    bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id, bridge=bridge)
+    t_scan: threading.Thread | None = None
+    if enable_scanner:
+        t_scan = threading.Thread(target=scanner_worker, daemon=True, name="yt-scanner")
+        t_scan.start()
+    t_yt = threading.Thread(target=youtube_worker, daemon=True, name="yt-uploader")
+    t_yt.start()
+
+    mode_name = "C# HTTP/2 TelegramFastPoller" if (bridge and bridge.is_alive()) else "Python keep-alive poller"
+    logger.info(
+        "YouTube Automation Engine %s (%s, RAW=%s)...",
+        "waiting for pending approvals/uploads" if wait_until_idle else "running",
+        mode_name,
+        cfg.raw_dir,
+    )
+    deadline = (time.monotonic() + timeout_seconds) if (wait_until_idle and timeout_seconds > 0) else None
+    try:
+        while not stop_event.is_set():
+            if wait_until_idle:
+                pending = repo.list_videos(WAITABLE_STATES)
+                if not pending and not upload_active.is_set():
+                    logger.info("All pending videos finished.")
+                    break
+                if deadline is not None and time.monotonic() >= deadline:
+                    logger.info("Wait timeout reached with %d video(s) still pending.", len(pending))
+                    break
+            try:
+                if bridge is not None and bridge.is_alive():
+                    updates = bridge.drain_updates(wait_seconds=0.5)
+                else:
+                    if bridge is not None:
+                        logger.warning("C# TelegramFastPoller exited; switching to Python keep-alive polling.")
+                        bridge.close()
+                        bridge = None
+                        bot.bridge = None
+                    poll_t = 5 if wait_until_idle else 20
+                    updates = bot.get_updates(offset=offset, timeout=poll_t)
+
+                for u in updates:
+                    offset = max(offset, int(u["update_id"]) + 1)
+                    with ext_slots_lock:
+                        cur_slots = set(ext_slots_cache)
+                    res = handle_telegram_update(u, bot, repo, cfg, external_slots=cur_slots)
+                    if isinstance(res, str) and res.startswith("video_approved:"):
+                        upload_active.set()
+                        upload_wake.set()
+                if updates:
+                    offset_file.write_text(str(offset), encoding="utf-8")
+            except Exception as exc:
+                logger.error("Telegram loop error: %s", exc)
+                stop_event.wait(1.5)
+    finally:
+        stop_event.set()
+        upload_wake.set()
+        if t_scan is not None:
+            t_scan.join(timeout=3.0)
+        t_yt.join(timeout=5.0)
+        if bridge is not None:
+            bridge.close()
+        bot.close()
+    logger.info("Engine loop stopped cleanly.")
+    return 0
+
+
+def wait_for_pending_videos(
+    cfg: AppConfig,
+    repo: Repository,
+    logger: logging.Logger,
+    timeout_seconds: float = 3600.0,
+) -> int:
+    """Waits until all pending approval/upload videos complete (using active run or own C# FastPoller)."""
+    pending = repo.list_videos(WAITABLE_STATES)
+    if not pending:
+        logger.info("No pending videos awaiting approval or upload.")
+        return 0
+
+    with acquire_poller_lock(cfg.data_dir / "poller.lock") as has_lock:
+        if has_lock:
+            return run_engine_loop(
+                cfg,
+                repo,
+                logger,
+                enable_scanner=False,
+                wait_until_idle=True,
+                timeout_seconds=timeout_seconds,
+            )
+
+        logger.info("Another engine instance holds the Telegram poller lock; monitoring DB until pending videos complete...")
+        deadline = (time.monotonic() + timeout_seconds) if timeout_seconds > 0 else None
+        while True:
+            remaining = repo.list_videos(WAITABLE_STATES)
+            if not remaining:
+                logger.info("All pending videos completed by active engine instance.")
+                return 0
+            if deadline is not None and time.monotonic() >= deadline:
+                logger.info("Wait timeout reached with %d video(s) still pending.", len(remaining))
+                return 0
+            time.sleep(0.5)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="yt-automation", description="Local YouTube Automation Engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -239,7 +476,13 @@ def main() -> int:
     sub.add_parser("status")
     sub.add_parser("failed")
     sub.add_parser("upload-approved")
-    sub.add_parser("poll-telegram")
+
+    p_poll = sub.add_parser("poll-telegram")
+    p_poll.add_argument("--wait", action="store_true", help="Stay active until pending approvals/uploads finish")
+    p_poll.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds when --wait is set (0 = unlimited)")
+
+    p_wait = sub.add_parser("wait-pending")
+    p_wait.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds (0 = unlimited)")
 
     p_meta = sub.add_parser("submit-metadata")
     p_meta.add_argument("video_id")
@@ -327,125 +570,40 @@ def main() -> int:
         return 0
 
     if args.cmd == "poll-telegram":
-        try:
-            count = poll_telegram_once(cfg, repo, logger, timeout=0)
-            logger.info("Processed %d Telegram update(s).", count)
-        except Exception as exc:
-            logger.warning("Telegram poll skipped/failed: %s", exc)
+        if args.wait:
+            errs = cfg.validate(require_external=True)
+            if errs:
+                logger.error("Config validation failed: %s", "; ".join(errs))
+                return 1
+            return wait_for_pending_videos(cfg, repo, logger, timeout_seconds=args.timeout)
+        with acquire_poller_lock(cfg.data_dir / "poller.lock") as has_lock:
+            if not has_lock:
+                logger.info("Telegram poller lock held by active engine; skipping duplicate poll.")
+                return 0
+            try:
+                count = poll_telegram_once(cfg, repo, logger, timeout=0)
+                logger.info("Processed %d Telegram update(s).", count)
+            except Exception as exc:
+                logger.warning("Telegram poll skipped/failed: %s", exc)
         return 0
+
+    if args.cmd == "wait-pending":
+        errs = cfg.validate(require_external=True)
+        if errs:
+            logger.error("Config validation failed: %s", "; ".join(errs))
+            return 1
+        return wait_for_pending_videos(cfg, repo, logger, timeout_seconds=args.timeout)
 
     if args.cmd == "run":
         errs = cfg.validate(require_external=True)
         if errs:
             logger.error("Config validation failed: %s", "; ".join(errs))
             return 1
-
-        offset_file = cfg.data_dir / "tg_offset.txt"
-        offset = int(offset_file.read_text().strip()) if offset_file.exists() else 0
-
-        stop_event = threading.Event()
-        upload_wake = threading.Event()
-        ext_slots_lock = threading.Lock()
-        ext_slots_cache: set[str] = set()
-
-        def _stop(_sig: int, _frame: Any) -> None:
-            stop_event.set()
-            upload_wake.set()
-
-        signal.signal(signal.SIGINT, _stop)
-        signal.signal(signal.SIGTERM, _stop)
-
-        def scanner_worker() -> None:
-            scan_repo = Repository(cfg.db_path)
-            while not stop_event.is_set():
-                try:
-                    scan_raw_folder(cfg, scan_repo)
-                    process_inspections(cfg, scan_repo, logger)
-                except Exception as exc:
-                    logger.error("Scanner worker error: %s", exc)
-                stop_event.wait(2.0)
-
-        def youtube_worker() -> None:
-            yt_repo = Repository(cfg.db_path)
-            last_slot_sync = 0.0
-            while not stop_event.is_set():
-                try:
-                    now_ts = time.monotonic()
-                    if now_ts - last_slot_sync >= 60.0:
-                        try:
-                            tok = get_access_token(cfg.yt_token_file, cfg.yt_client_id, cfg.yt_client_secret)
-                            slots = list_scheduled_slots_on_youtube(tok, cfg.timezone)
-                            with ext_slots_lock:
-                                ext_slots_cache.clear()
-                                ext_slots_cache.update(slots)
-                        except Exception:
-                            pass
-                        last_slot_sync = now_ts
-                    upload_and_schedule_ready(cfg, yt_repo, logger, bot=bot)
-                except Exception as exc:
-                    logger.error("YouTube worker error: %s", exc)
-                upload_wake.wait(timeout=10.0)
-                upload_wake.clear()
-
-        bridge: CSharpTelegramBridge | None = None
-        poller_cmd = find_or_build_poller(cfg.root_dir, logger)
-        if poller_cmd:
-            try:
-                bridge = CSharpTelegramBridge(
-                    poller_cmd,
-                    cfg.telegram_bot_token,
-                    cfg.telegram_chat_id,
-                    offset=offset,
-                    poll_timeout=25,
-                    logger=logger,
-                )
-            except Exception as exc:
-                logger.warning("Failed to start C# TelegramFastPoller (using Python keep-alive fallback): %s", exc)
-                bridge = None
-
-        bot = TelegramBot(cfg.telegram_bot_token, cfg.telegram_chat_id, bridge=bridge)
-        t_scan = threading.Thread(target=scanner_worker, daemon=True, name="yt-scanner")
-        t_yt = threading.Thread(target=youtube_worker, daemon=True, name="yt-uploader")
-        t_scan.start()
-        t_yt.start()
-
-        mode_name = "C# HTTP/2 TelegramFastPoller" if (bridge and bridge.is_alive()) else "Python keep-alive poller"
-        logger.info("YouTube Automation Engine running (%s, RAW=%s)...", mode_name, cfg.raw_dir)
-        try:
-            while not stop_event.is_set():
-                try:
-                    if bridge is not None and bridge.is_alive():
-                        updates = bridge.drain_updates(wait_seconds=0.5)
-                    else:
-                        if bridge is not None:
-                            logger.warning("C# TelegramFastPoller exited; switching to Python keep-alive polling.")
-                            bridge.close()
-                            bridge = None
-                            bot.bridge = None
-                        updates = bot.get_updates(offset=offset, timeout=20)
-
-                    for u in updates:
-                        offset = max(offset, int(u["update_id"]) + 1)
-                        with ext_slots_lock:
-                            cur_slots = set(ext_slots_cache)
-                        res = handle_telegram_update(u, bot, repo, cfg, external_slots=cur_slots)
-                        if isinstance(res, str) and res.startswith("video_approved:"):
-                            upload_wake.set()
-                    if updates:
-                        offset_file.write_text(str(offset), encoding="utf-8")
-                except Exception as exc:
-                    logger.error("Telegram loop error: %s", exc)
-                    stop_event.wait(1.5)
-        finally:
-            stop_event.set()
-            upload_wake.set()
-            t_scan.join(timeout=3.0)
-            t_yt.join(timeout=3.0)
-            if bridge is not None:
-                bridge.close()
-            bot.close()
-        logger.info("Graceful shutdown complete.")
-        return 0
+        with acquire_poller_lock(cfg.data_dir / "poller.lock") as has_lock:
+            if not has_lock:
+                logger.error("Another app.main run instance is already polling Telegram.")
+                return 1
+            return run_engine_loop(cfg, repo, logger, enable_scanner=True, wait_until_idle=False)
 
     return 0
 
