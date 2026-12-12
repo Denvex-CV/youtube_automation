@@ -52,9 +52,9 @@ A local Windows-based YouTube publishing pipeline with SQLite state persistence,
   - Classifies videos as `short` (`<= 180s` and `height >= width`) or `long`.
   - Generates a multi-shot filmstrip and 6 candidate frames (via `video-use` `helpers/timeline_view.py` if `VIDEO_USE_DIR` is present, otherwise FFmpeg multi-shot fallback). No audio transcription provider is implemented; `transcription_status` is recorded as `not_implemented`.
 - **Thumbnail Generation (`app/ai/thumbnail.py`):**
-  - Evaluates candidate frames and filters out black or near-white frames.
-  - Crops/scales to exact `1280x720` (16:9), overlays a bold headline, and saves versioned JPEGs (`<video_id>_v<N>.jpg`) to the configured thumbnails directory.
-  - Validates exact dimensions, image readability, and the 2 MB YouTube thumbnail limit.
+  - Format-aware output: generates `720x1280` (`9:16`) thumbnails for Shorts (`video_type == "short"`) and `1280x720` (`16:9`) thumbnails for Long-form videos (`video_type == "long"`).
+  - Supports multiple layout styles (`multi_frame`, `poster_card`, `graphic_typographic`, `clean_hero`) with automatic letterbox/caption-strip trimming, radial spotlight canvas, safe-zone typography, optional zero-card Cloudflare Workers AI / Hugging Face background hooks, or custom `--thumbnail-path` images, and rotates styles on Telegram `REGENERATE`.
+  - Evaluates candidate frames to reject black or flat frames and validates exact target dimensions, image readability, and the 2 MB YouTube thumbnail limit.
 - **Metadata Validation (`app/ai/metadata.py`):**
   - Enforces YouTube title length (`1..100` characters), minimum description length (`>= 40` characters), and tag byte/character limits (`<= 480` characters).
   - Strips `MM:SS` chapter timestamps from Shorts descriptions.
@@ -159,7 +159,7 @@ All configuration is loaded from `.env` via [app/config.py](app/config.py). See 
 | Variable | Purpose | Required | Format / Example | Sensitive |
 |---|---|---|---|---|
 | `RAW_DIR` | Input folder watched for new videos | Optional (defaults to `./RAW Videos`) | `D:\Videos\RAW Videos` | No |
-| `THUMB_DIR` | Output folder for generated `1280x720` thumbnails | Optional (defaults to `./thumbnails`) | `D:\Pictures\Raw Thumbnails` | No |
+| `THUMB_DIR` | Output folder for generated thumbnails (`720x1280` Shorts / `1280x720` Long) | Optional (defaults to `./thumbnails`) | `D:\Pictures\Raw Thumbnails` | No |
 | `SCHEDULED_DIR` | Archive folder for uploaded & scheduled videos | Optional (defaults to `./Scheduled`) | `D:\Videos\Scheduled` | No |
 | `DENIED_DIR` | Archive folder for denied videos | Optional (defaults to `./Denied`) | `D:\Videos\Denied` | No |
 | `ACCEPTED_DIR` | Staging folder for approved videos awaiting/during upload | Optional (defaults to `./Accepted`) | `D:\Videos\Accepted` | No |
@@ -167,6 +167,9 @@ All configuration is loaded from `.env` via [app/config.py](app/config.py). See 
 | `POST_TIME` | Default daily publish time (24h `HH:MM`) | Optional (default: `21:00`) | `21:00` | No |
 | `STABILITY_SECONDS` | Wait time for file size/mtime stability | Optional (default: `5`) | `5` | No |
 | `VIDEO_USE_DIR` | Optional path to `video-use` skill (`helpers/timeline_view.py`) | Optional (defaults to `./video-use`) | `D:\skills\video-use` | No |
+| `CLOUDFLARE_ACCOUNT_ID` | Optional Cloudflare Workers AI account ID (free tier, no credit card) | Optional | `your-account-id` | **Yes** |
+| `CLOUDFLARE_API_TOKEN` | Optional Cloudflare Workers AI token for AI thumbnail backgrounds | Optional | `cf-token...` | **Yes** |
+| `HF_TOKEN` | Optional Hugging Face token (`FLUX.1-schnell`) for AI backgrounds | Optional | `hf_...` | **Yes** |
 | `TELEGRAM_BOT_TOKEN` | Telegram Bot API token | Required for `run` / Telegram | `123456:ABC-DEF...` | **Yes** |
 | `TELEGRAM_CHAT_ID` | Authorized Telegram user/chat ID | Required for `run` / Telegram | `123456789` | **Yes** |
 | `YT_CLIENT_ID` | Google Cloud OAuth 2.0 Client ID | Required for YouTube upload | `...apps.googleusercontent.com` | **Yes** |

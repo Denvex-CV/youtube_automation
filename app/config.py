@@ -40,6 +40,9 @@ class AppConfig:
     yt_token_file: Path
     made_for_kids: bool
     video_use_dir: Path
+    hf_token: str = ""
+    cloudflare_account_id: str = ""
+    cloudflare_api_token: str = ""
 
     def ensure_dirs(self) -> None:
         for d in (
@@ -115,4 +118,7 @@ def load_config(root_dir: Path | None = None) -> AppConfig:
         yt_token_file=yt_token_file,
         made_for_kids=os.environ.get("MADE_FOR_KIDS", "false").lower() == "true",
         video_use_dir=Path(os.environ.get("VIDEO_USE_DIR") or (root / "video-use")).resolve(),
+        hf_token=os.environ.get("HF_TOKEN", "").strip(),
+        cloudflare_account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip(),
+        cloudflare_api_token=os.environ.get("CLOUDFLARE_API_TOKEN", "").strip(),
     )

@@ -88,13 +88,26 @@ def submit_metadata_for_video(
     repo.transition(video_id, VideoState.GENERATING_THUMBNAIL, metadata_json=validated)
 
     insp = json.loads(video["inspection_json"])
-    frames = insp.get("candidate_frames") or []
+    raw_frames = insp.get("candidate_frames") or []
+    picks = validated.get("thumbnail_frames") or []
+    frames = [raw_frames[i] for i in picks if 0 <= i < len(raw_frames)] or raw_frames
+    vtype = video.get("video_type") or insp.get("video_type") or "long"
     thumb_path = generate_thumbnail(
         video_id=video_id,
         version=1,
         candidate_frames=frames,
         headline=validated["thumbnail_headline"],
         thumb_dir=cfg.thumb_dir,
+        video_type=vtype,
+        custom_thumbnail_path=validated.get("custom_thumbnail_path") or None,
+        thumbnail_style=validated.get("thumbnail_style") or "auto",
+        thumbnail_prompt=validated.get("thumbnail_prompt") or "",
+        thumbnail_badge=validated.get("thumbnail_badge") or "",
+        thumbnail_accent=validated.get("thumbnail_accent") or "",
+        overlay_text=bool(validated.get("thumbnail_overlay_text", True)),
+        cloudflare_account_id=cfg.cloudflare_account_id,
+        cloudflare_api_token=cfg.cloudflare_api_token,
+        hf_token=cfg.hf_token,
     )
     updated = repo.transition(
         video_id,
@@ -488,6 +501,8 @@ def main() -> int:
     p_meta.add_argument("video_id")
     p_meta.add_argument("--json", dest="json_str")
     p_meta.add_argument("--json-file")
+    p_meta.add_argument("--thumbnail-path")
+    p_meta.add_argument("--no-text-overlay", action="store_true")
     p_meta.add_argument("--no-telegram", action="store_true")
 
     p_retry = sub.add_parser("retry")
@@ -547,7 +562,12 @@ def main() -> int:
         waiting_meta = repo.list_videos([VideoState.GENERATING_METADATA])
         for v in waiting_meta:
             insp = json.loads(v["inspection_json"])
-            print(f"NEEDS_METADATA {v['id']} | {v['filename']} | {v['video_type']} | filmstrip={insp.get('filmstrip_path')}")
+            tsize = insp.get("thumbnail_size") or ([720, 1280] if v["video_type"] == "short" else [1280, 720])
+            aspect = insp.get("aspect_label") or ("9:16" if v["video_type"] == "short" else "16:9")
+            print(
+                f"NEEDS_METADATA {v['id']} | {v['filename']} | {v['video_type']} "
+                f"| thumb={tsize[0]}x{tsize[1]} ({aspect}) | filmstrip={insp.get('filmstrip_path')}"
+            )
         if not waiting_meta and not ready:
             print("No videos awaiting metadata.")
         return 0
@@ -558,7 +578,12 @@ def main() -> int:
             print("Provide --json or --json-file", file=sys.stderr)
             return 1
         try:
-            updated = submit_metadata_for_video(cfg, repo, args.video_id, json.loads(raw_text), send_telegram=not args.no_telegram)
+            payload = json.loads(raw_text)
+            if args.thumbnail_path:
+                payload["custom_thumbnail_path"] = args.thumbnail_path
+            if args.no_text_overlay:
+                payload["thumbnail_overlay_text"] = False
+            updated = submit_metadata_for_video(cfg, repo, args.video_id, payload, send_telegram=not args.no_telegram)
             print(f"Submitted metadata & thumbnail for {updated['id']} -> {updated['state']}")
             return 0
         except MetadataValidationError as exc:

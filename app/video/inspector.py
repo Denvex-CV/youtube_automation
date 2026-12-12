@@ -59,6 +59,8 @@ def inspect_video(video_path: Path, probe: dict[str, Any], cfg: AppConfig, work_
 
     return {
         "video_type": cls.video_type,
+        "thumbnail_size": list(cls.thumbnail_size),
+        "aspect_label": cls.aspect_label,
         "classification_confidence": cls.confidence,
         "classification_reason": cls.reason,
         "duration": duration,

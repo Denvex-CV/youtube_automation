@@ -352,3 +352,56 @@ def test_telegram_bot_keepalive_reuse_and_bridge_delegation(monkeypatch: pytest.
     fast_bot = TelegramBot("tok", "123", bridge=bridge)
     assert fast_bot.send_message("hi") == {"message_id": 77}
     bridge.call_json.assert_called_once()
+
+
+def test_short_and_long_thumbnail_formats_styles_and_letterbox_trim(tmp_path: Path) -> None:
+    from app.ai.thumbnail import extract_active_content
+
+    # Simulate a vertical 720x1280 video frame with thick top/bottom black letterboxes
+    f1 = tmp_path / "letterbox_1.jpg"
+    f2 = tmp_path / "letterbox_2.jpg"
+    for fp, fill in ((f1, (20, 180, 120)), (f2, (220, 90, 40))):
+        canvas = Image.new("RGB", (720, 1280), (0, 0, 0))
+        strip = Image.new("RGB", (720, 380), fill)
+        canvas.paste(strip, (0, 450))
+        canvas.save(fp)
+
+    with Image.open(f1) as im:
+        trimmed, heavy = extract_active_content(im)
+        assert heavy is True
+        assert trimmed.size[1] < 420
+
+    # Short format generates 720x1280 across auto/multi_frame/poster_card/graphic_typographic
+    assert classify_video(40.0, 720, 1280).thumbnail_size == (720, 1280)
+    assert classify_video(240.0, 1920, 1080).thumbnail_size == (1280, 720)
+    for ver, style in enumerate(("multi_frame", "poster_card", "graphic_typographic"), start=1):
+        out_short = generate_thumbnail(
+            "short_demo",
+            ver,
+            [str(f1), str(f2)],
+            "SHORTS HOOK TEST",
+            tmp_path / "thumbs",
+            video_type="short",
+            thumbnail_style=style,
+            thumbnail_badge="NEW EDIT",
+            thumbnail_accent="#10B981",
+        )
+        validate_thumbnail(out_short, video_type="short")
+        with Image.open(out_short) as sim:
+            assert sim.size == (720, 1280)
+
+    # Custom artwork path supported for long 1280x720
+    custom = tmp_path / "custom_bg.png"
+    Image.new("RGB", (1024, 1024), (30, 80, 200)).save(custom)
+    out_custom = generate_thumbnail(
+        "long_custom",
+        1,
+        [],
+        "LONG VIDEO TITLE",
+        tmp_path / "thumbs",
+        video_type="long",
+        custom_thumbnail_path=custom,
+    )
+    validate_thumbnail(out_custom, video_type="long")
+    with Image.open(out_custom) as lim:
+        assert lim.size == (1280, 720)
