@@ -59,19 +59,19 @@ A local Windows-based YouTube publishing pipeline with SQLite state persistence,
   - Enforces YouTube title length (`1..100` characters), minimum description length (`>= 40` characters), and tag byte/character limits (`<= 480` characters).
   - Strips `MM:SS` chapter timestamps from Shorts descriptions.
   - Validates YouTube category IDs and ISO language codes.
-- **Telegram Two-Step Approval (`app/telegram/`):**
+- **Telegram Multi-Step Approval (`app/telegram/`):**
   - Restricts all commands and callback buttons to the single authorized `TELEGRAM_CHAT_ID`.
   - Deduplicates callback query IDs and rejects stale versioned buttons.
-  - Supports **Step 1 (Thumbnail Approval)** and **Step 2 (Video & Schedule Approval)**.
+  - Supports **Step 1 (Thumbnail Approval)**, **Step 2 (Video & Date Approval)**, and **Step 2b (Visibility Selection: Public, Scheduled, or Unlisted)**.
 - **Scheduling (`app/scheduling/scheduler.py`):**
   - Defaults to `21:00` (`Asia/Kolkata`) tonight if before 9:00 PM, or tomorrow at 9:00 PM otherwise.
   - Atomically reserves slots in SQLite and checks against existing channel scheduled slots.
 - **YouTube Integration (`app/youtube/`):**
   - Refreshes OAuth 2.0 access tokens from a local token file.
-  - Performs chunked resumable uploads (`uploadType=resumable`) with progress persistence (`upload_session_uri`, `upload_bytes_sent`) and exponential backoff on transient HTTP 5xx/network errors.
+  - Performs chunked resumable uploads (`uploadType=resumable`) with `public`, `unlisted`, or `private` + `publishAt` (`scheduled`) visibility, progress persistence (`upload_session_uri`, `upload_bytes_sent`), and exponential backoff on transient HTTP 5xx/network errors.
   - Attaches the approved thumbnail via `thumbnails.set` and verifies a non-empty response.
 - **Storage & Recovery (`app/storage/`, `app/recovery/`):**
-  - Moves approved uploads to the scheduled archive directory and denied videos to the denied directory without deleting the source before verification.
+  - Stages approved videos in `ACCEPTED_DIR`, moves completed uploads to `SCHEDULED_DIR`, and moves denied videos to `DENIED_DIR` without deleting the source before verification.
   - Reconciles interrupted states on startup.
 
 ---
@@ -118,7 +118,15 @@ flowchart TD
 
 ## Installation and Setup
 
-1. **Clone the repository:**
+### Option A — AI Agent Automated Setup (Recommended if using an AI Agent)
+
+Use [setup.md](setup.md): give that file along with this repository (or extracted release ZIP) to an AI agent that supports coding and scheduled automation (such as Antigravity, Claude, or Codex).
+
+The prompt in [setup.md](setup.md) instructs the agent to **check that your `.env` credentials/keys/OAuth token exist first (stopping if anything is missing)**, ask for or run `setup.bat` for your five folder paths, verify the local test suite, and set up the recurring automation for you.
+
+### Option B — Manual Windows Setup
+
+1. **Clone the repository (or extract a release ZIP):**
    ```powershell
    git clone https://github.com/Denvex-CV/youtube_automation.git
    cd youtube_automation
