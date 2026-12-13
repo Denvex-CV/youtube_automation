@@ -2,19 +2,33 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
+import random
 import re
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageStat
+
+logger = logging.getLogger("yt_auto")
 
 TARGET_SIZES: dict[str, tuple[int, int]] = {
     "short": (720, 1280),
     "long": (1280, 720),
 }
 
-STYLE_ROTATION: tuple[str, ...] = ("multi_frame", "poster_card", "graphic_typographic", "clean_hero")
+STYLE_ROTATION: tuple[str, ...] = ("multi_frame", "poster_card", "clean_hero", "graphic_typographic")
+
+_AI_VARIATION_CUES: tuple[str, ...] = (
+    "fresh alternate composition, dynamic wide-angle hero shot, dramatic side lighting",
+    "bold close-up focal perspective, high-contrast neon rim lighting, vibrant mood",
+    "cinematic low-angle viewpoint, intense depth of field, striking color contrast",
+    "diagonal action framing, bright studio spotlights, expressive energetic composition",
+)
+
+_REGEN_ACCENTS: tuple[str, ...] = ("#FACC15", "#10B981", "#38BDF8", "#F43F5E", "#A855F7", "#FB923C")
 
 
 class ThumbnailValidationError(ValueError):
@@ -55,23 +69,41 @@ def select_best_frame(candidate_paths: list[Path]) -> Path:
     return best_path
 
 
-def select_diverse_frames(candidate_paths: list[Path], limit: int = 3) -> list[Path]:
-    """Selects valid non-black frames spread evenly across the video timeline."""
+def select_frame_for_variant(candidate_paths: list[Path], variant: int = 1) -> Path:
+    """Picks the highest-scoring frame for v1 and steps through distinct ranked frames on v2+."""
+    existing = [p for p in candidate_paths if p.exists()]
+    if not existing:
+        raise FileNotFoundError("No valid candidate frames available for thumbnail")
+    if variant <= 1 or len(existing) == 1:
+        return select_best_frame(existing)
+
+    scored = [(score_frame(p), idx, p) for idx, p in enumerate(existing)]
+    valid = [item for item in scored if item[0] > 0]
+    pool = valid if valid else scored
+    ranked = [item[2] for item in sorted(pool, key=lambda x: (-x[0], x[1]))]
+    return ranked[(variant - 1) % len(ranked)]
+
+
+def select_diverse_frames(candidate_paths: list[Path], limit: int = 3, variant: int = 1) -> list[Path]:
+    """Selects valid non-black frames spread across the video timeline, varying offset per variant."""
     valid = [p for p in candidate_paths if p.exists() and score_frame(p) > 0]
     if not valid:
         existing = [p for p in candidate_paths if p.exists()]
         if not existing:
             raise FileNotFoundError("No valid candidate frames available for thumbnail")
-        return existing[:limit]
+        valid = existing
     if len(valid) <= limit:
-        return valid
-    step = (len(valid) - 1) / max(1, limit - 1)
+        shift = (max(0, variant - 1)) % len(valid)
+        return valid[shift:] + valid[:shift]
+    shift = (max(0, variant - 1)) % len(valid)
+    rotated = valid[shift:] + valid[:shift]
+    step = (len(rotated) - 1) / max(1, limit - 1)
     picks: list[Path] = []
     seen: set[int] = set()
     for i in range(limit):
-        idx = min(len(valid) - 1, round(i * step))
+        idx = min(len(rotated) - 1, round(i * step))
         if idx not in seen:
-            picks.append(valid[idx])
+            picks.append(rotated[idx])
             seen.add(idx)
     return picks
 
@@ -114,34 +146,48 @@ def generate_ai_background(
     cloudflare_account_id: str = "",
     cloudflare_api_token: str = "",
     hf_token: str = "",
+    variant: int = 1,
+    seed: int | None = None,
 ) -> Path | None:
     """Optionally generates AI artwork using free zero-credit-card providers when configured."""
-    if not prompt.strip():
+    base_prompt = prompt.strip()
+    if not base_prompt:
         return None
     out_raw_path.parent.mkdir(parents=True, exist_ok=True)
 
+    eff_variant = max(1, int(variant))
+    eff_seed = seed if seed is not None else (None if eff_variant <= 1 else random.SystemRandom().randint(1, 2_147_483_647))
+    eff_prompt = (
+        base_prompt
+        if eff_variant <= 1
+        else f"{base_prompt}, {_AI_VARIATION_CUES[(eff_variant - 2) % len(_AI_VARIATION_CUES)]}"
+    )
+
     # 1. Cloudflare Workers AI (free 10k Neurons/day, no credit card)
     if cloudflare_account_id and cloudflare_api_token:
+        phoenix_body: dict[str, object] = {
+            "prompt": eff_prompt,
+            "negative_prompt": "text, watermark, subtitle, logo, blurry, distorted",
+            "width": width,
+            "height": height,
+            "num_steps": 16,
+        }
+        flux_body: dict[str, object] = {"prompt": eff_prompt, "steps": 6}
+        lucid_body: dict[str, object] = {"prompt": eff_prompt, "width": width, "height": height, "steps": 20}
+        if eff_seed is not None:
+            phoenix_body["seed"] = eff_seed
+            flux_body["seed"] = eff_seed
+            lucid_body["seed"] = eff_seed
+
         cf_attempts: list[tuple[str, dict[str, object]]] = [
-            (
-                "@cf/leonardo/phoenix-1.0",
-                {
-                    "prompt": prompt,
-                    "negative_prompt": "text, watermark, subtitle, logo, blurry, distorted",
-                    "width": width,
-                    "height": height,
-                    "num_steps": 20,
-                },
-            ),
-            (
-                "@cf/black-forest-labs/flux-1-schnell",
-                {"prompt": prompt, "steps": 6},
-            ),
-            (
-                "@cf/leonardo/lucid-origin",
-                {"prompt": prompt, "width": width, "height": height, "steps": 20},
-            ),
+            ("@cf/leonardo/phoenix-1.0", phoenix_body),
+            ("@cf/black-forest-labs/flux-1-schnell", flux_body),
+            ("@cf/leonardo/lucid-origin", lucid_body),
         ]
+        if eff_variant > 1:
+            rot = (eff_variant - 1) % len(cf_attempts)
+            cf_attempts = cf_attempts[rot:] + cf_attempts[:rot]
+
         for cf_model, body in cf_attempts:
             url = f"https://api.cloudflare.com/client/v4/accounts/{cloudflare_account_id}/ai/run/{cf_model}"
             req = urllib.request.Request(
@@ -163,16 +209,24 @@ def generate_ai_background(
                 elif len(raw) > 1000:
                     out_raw_path.write_bytes(raw)
                     return out_raw_path
-            except Exception:
+            except urllib.error.HTTPError as exc:
+                err_txt = exc.read().decode("utf-8", errors="ignore")[:200]
+                logger.warning("Cloudflare AI %s returned HTTP %s: %s", cf_model, exc.code, err_txt)
+                continue
+            except Exception as exc:
+                logger.warning("Cloudflare AI %s failed: %s", cf_model, exc)
                 continue
 
     # 2. Hugging Face Inference Providers (optional HF_TOKEN with credits)
     if hf_token:
         url = "https://router.huggingface.co/fal-ai/fal-ai/flux/schnell"
         img_size = "portrait_16_9" if height > width else "landscape_16_9"
+        hf_payload: dict[str, object] = {"prompt": eff_prompt, "image_size": img_size}
+        if eff_seed is not None:
+            hf_payload["seed"] = eff_seed
         req = urllib.request.Request(
             url,
-            data=json.dumps({"prompt": prompt, "image_size": img_size}).encode("utf-8"),
+            data=json.dumps(hf_payload).encode("utf-8"),
             headers={"Authorization": f"Bearer {hf_token}", "Content-Type": "application/json"},
             method="POST",
         )
@@ -182,8 +236,11 @@ def generate_ai_background(
             if len(raw) > 1000 and raw[:1] != b"{":
                 out_raw_path.write_bytes(raw)
                 return out_raw_path
-        except Exception:
-            pass
+        except urllib.error.HTTPError as exc:
+            err_txt = exc.read().decode("utf-8", errors="ignore")[:200]
+            logger.warning("Hugging Face image generation returned HTTP %s: %s", exc.code, err_txt)
+        except Exception as exc:
+            logger.warning("Hugging Face image generation failed: %s", exc)
 
     return None
 
@@ -404,18 +461,24 @@ def generate_thumbnail(
             cloudflare_account_id=cloudflare_account_id,
             cloudflare_api_token=cloudflare_api_token,
             hf_token=hf_token,
+            variant=version,
         )
+
+    if version > 1:
+        alt_pool = [h for h in _REGEN_ACCENTS if _parse_hex_color(h, chosen_accent) != chosen_accent] or list(_REGEN_ACCENTS)
+        chosen_accent = _parse_hex_color(alt_pool[(version - 2) % len(alt_pool)], chosen_accent)
 
     if ai_source is not None:
         with Image.open(ai_source) as src:
-            img = _crop_to_target(src.convert("RGB"), target_w, target_h)
+            crop_focus = ("center", "upper", "lower")[max(0, version - 1) % 3]
+            img = _crop_to_target(src.convert("RGB"), target_w, target_h, focus=crop_focus)
             img = ImageEnhance.Contrast(img).enhance(1.10)
             img = ImageEnhance.Color(img).enhance(1.10)
         canvas = img.convert("RGBA")
         resolved_style = "ai_art"
     else:
         frame_paths = [Path(p) for p in candidate_frames]
-        best_path = select_best_frame(frame_paths)
+        best_path = select_frame_for_variant(frame_paths, variant=version)
         with Image.open(best_path) as b_im:
             best_raw = b_im.convert("RGB")
         best_clean, heavy_letterbox = extract_active_content(best_raw)
@@ -423,6 +486,9 @@ def generate_thumbnail(
         if style == "auto":
             if version > 1:
                 resolved_style = STYLE_ROTATION[(version - 1) % len(STYLE_ROTATION)]
+                if resolved_style == "graphic_typographic" and len([p for p in frame_paths if p.exists()]) >= 2:
+                    # Prefer distinct video shots over plain emblem rings when candidate frames exist
+                    resolved_style = ("poster_card", "multi_frame", "clean_hero")[(version - 2) % 3]
                 if heavy_letterbox and resolved_style == "clean_hero":
                     resolved_style = "poster_card"
             elif video_type == "short" and heavy_letterbox:
@@ -438,7 +504,7 @@ def generate_thumbnail(
             canvas = _build_glow_canvas(target_w, target_h, chosen_accent, backdrop_src=best_clean)
             canvas = _render_graphic_emblem(canvas, chosen_accent, video_type)
         elif resolved_style == "multi_frame":
-            diverse = select_diverse_frames(frame_paths, limit=3)
+            diverse = select_diverse_frames(frame_paths, limit=3, variant=version)
             cleaned: list[Image.Image] = []
             for dp in diverse:
                 with Image.open(dp) as dim:
@@ -477,7 +543,8 @@ def generate_thumbnail(
         else:  # clean_hero
             graded = ImageEnhance.Contrast(best_clean).enhance(1.16)
             graded = ImageEnhance.Color(graded).enhance(1.18)
-            canvas = _crop_to_target(graded, target_w, target_h, focus="center").convert("RGBA")
+            crop_focus = ("center", "upper", "lower")[max(0, version - 1) % 3]
+            canvas = _crop_to_target(graded, target_w, target_h, focus=crop_focus).convert("RGBA")
 
     if overlay_text:
         scrim = Image.new("RGBA", (target_w, target_h), (0, 0, 0, 0))

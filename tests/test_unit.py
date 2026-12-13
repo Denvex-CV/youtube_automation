@@ -567,3 +567,142 @@ def test_youtube_thumbnail_waits_for_processing_and_detects_mime(
     monkeypatch.setattr(urllib.request, "urlopen", fail_proc_urlopen)
     with pytest.raises(ThumbnailUploadError):
         wait_for_video_processing("tok", "vid_fail", timeout_seconds=5.0, poll_interval=0.01)
+
+
+def test_thumbnail_regenerate_produces_distinct_frames_styles_and_ai_seeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+    import io
+    import json
+    import urllib.request
+    from unittest.mock import MagicMock
+    from PIL import Image, ImageDraw
+    from app.ai.thumbnail import generate_ai_background, select_frame_for_variant
+    from app.config import load_config
+    from app.database.models import VideoState
+    from app.database.repository import Repository
+    from app.telegram.approvals import handle_telegram_update
+    from app.telegram.bot import TelegramBot
+
+    frames: list[Path] = []
+    colors = [(220, 40, 40), (30, 190, 80), (40, 120, 235), (235, 190, 30)]
+    for i, c in enumerate(colors):
+        fp = tmp_path / f"frame_{i}.jpg"
+        im = Image.new("RGB", (720, 1280), (20, 20, 25))
+        d = ImageDraw.Draw(im)
+        d.rectangle([80 + i * 25, 250 + i * 40, 560, 820], fill=c)
+        d.ellipse([150, 300 + i * 30, 450, 600 + i * 30], fill=(255, 255, 255))
+        im.save(fp)
+        frames.append(fp)
+
+    picked = [select_frame_for_variant(frames, variant=v) for v in (1, 2, 3, 4)]
+    assert len(set(picked)) == 4
+
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Thumbs"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Sched"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+    monkeypatch.delenv("CLOUDFLARE_ACCOUNT_ID", raising=False)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+
+    meta = {
+        "title": "Regen Check",
+        "description": "Long enough description for validation check.",
+        "tags": ["test"],
+        "category_id": "24",
+        "language": "en",
+        "thumbnail_headline": "LOST THE TRADE",
+        "thumbnail_badge": "TUNA",
+        "thumbnail_style": "high_contrast",
+        "thumbnail_accent": "#84CC16",
+        "thumbnail_prompt": "neon blender chart",
+        "summary": "Demo",
+    }
+    v1_path = generate_thumbnail(
+        "vid_rg",
+        1,
+        [str(p) for p in frames],
+        meta["thumbnail_headline"],
+        cfg.thumb_dir,
+        video_type="short",
+        thumbnail_style=meta["thumbnail_style"],
+        thumbnail_badge=meta["thumbnail_badge"],
+        thumbnail_accent=meta["thumbnail_accent"],
+    )
+    repo.create_video("vid_rg", str(cfg.raw_dir / "v.mp4"), "v.mp4", 10, 1, "hrg")
+    repo.transition("vid_rg", VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition("vid_rg", VideoState.INSPECTING)
+    repo.transition(
+        "vid_rg",
+        VideoState.GENERATING_METADATA,
+        video_type="short",
+        probe_json={"duration": 30.0},
+        inspection_json={"video_type": "short", "candidate_frames": [str(p) for p in frames]},
+    )
+    repo.transition("vid_rg", VideoState.GENERATING_THUMBNAIL, metadata_json=meta)
+    repo.transition("vid_rg", VideoState.WAITING_FOR_THUMBNAIL_APPROVAL, thumbnail_path=str(v1_path), thumbnail_version=1)
+
+    bot = TelegramBot("tok", "12345")
+    bot.send_photo = MagicMock(return_value={"message_id": 200})
+    bot.send_message = MagicMock(return_value={"message_id": 201})
+    bot.answer_callback = MagicMock()
+    bot.clear_buttons = MagicMock()
+
+    out_paths = [v1_path]
+    for prev_ver in (1, 2, 3):
+        res = handle_telegram_update(
+            {"callback_query": {"id": f"rg{prev_ver}", "data": f"thumb_regen:vid_rg:v{prev_ver}", "message": {"chat": {"id": "12345"}}}},
+            bot,
+            repo,
+            cfg,
+        )
+        assert res == f"thumb_regen:vid_rg"
+        rec = repo.get_video("vid_rg")
+        assert int(rec["thumbnail_version"]) == prev_ver + 1
+        out_paths.append(Path(rec["thumbnail_path"]))
+
+    hashes = {hashlib.sha256(p.read_bytes()).hexdigest() for p in out_paths}
+    assert len(hashes) == 4
+    for p in out_paths:
+        validate_thumbnail(p, video_type="short")
+
+    # Verify AI background regeneration injects distinct seeds, prompt variation, and model rotation
+    ai_calls: list[tuple[str, dict]] = []
+    png_buf = io.BytesIO()
+    Image.effect_noise((128, 128), 35.0).convert("RGB").save(png_buf, format="PNG")
+    fake_bytes = png_buf.getvalue()
+    assert len(fake_bytes) > 1000
+
+    class FakeResp:
+        def __init__(self, b: bytes):
+            self._b = b
+            self.headers = {"Content-Type": "image/png"}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._b
+
+    def fake_urlopen(req, timeout=45):
+        ai_calls.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+        return FakeResp(fake_bytes)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    generate_ai_background("neon blender", 720, 1280, tmp_path / "a1.png", cloudflare_account_id="acc", cloudflare_api_token="tok", variant=1)
+    generate_ai_background("neon blender", 720, 1280, tmp_path / "a2.png", cloudflare_account_id="acc", cloudflare_api_token="tok", variant=2)
+    generate_ai_background("neon blender", 720, 1280, tmp_path / "a3.png", cloudflare_account_id="acc", cloudflare_api_token="tok", variant=3)
+    assert "phoenix-1.0" in ai_calls[0][0] and "seed" not in ai_calls[0][1]
+    assert "flux-1-schnell" in ai_calls[1][0] and isinstance(ai_calls[1][1].get("seed"), int)
+    assert ai_calls[1][1]["prompt"] != ai_calls[0][1]["prompt"]
+    assert "lucid-origin" in ai_calls[2][0] and isinstance(ai_calls[2][1].get("seed"), int)
+    assert ai_calls[2][1]["prompt"] != ai_calls[1][1]["prompt"]

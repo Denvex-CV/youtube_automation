@@ -165,7 +165,7 @@ def handle_telegram_update(
             ):
                 ack("Stale thumbnail button")
                 return "stale"
-            ack("Regenerating thumbnail...")
+            ack("Regenerating fresh thumbnail...")
             if video.get("telegram_thumb_msg_id"):
                 bot.clear_buttons(int(video["telegram_thumb_msg_id"]))
             repo.transition(video["id"], VideoState.GENERATING_THUMBNAIL)
@@ -173,23 +173,28 @@ def handle_telegram_update(
             insp = json.loads(video["inspection_json"])
             meta = json.loads(video["metadata_json"])
             frames = insp.get("candidate_frames") or []
-            # Rotate frame choice on regeneration
-            rotated = frames[new_ver % len(frames) :] + frames[: new_ver % len(frames)] if frames else []
-            t_path = generate_thumbnail(
-                video["id"],
-                new_ver,
-                rotated,
-                meta["thumbnail_headline"],
-                cfg.thumb_dir,
-                video_type=video.get("video_type") or insp.get("video_type") or "long",
-                thumbnail_badge=meta.get("thumbnail_badge") or "",
-                thumbnail_prompt=meta.get("thumbnail_prompt") or "",
-                thumbnail_accent=meta.get("thumbnail_accent") or "",
-                overlay_text=bool(meta.get("thumbnail_overlay_text", True)),
-                cloudflare_account_id=cfg.cloudflare_account_id,
-                cloudflare_api_token=cfg.cloudflare_api_token,
-                hf_token=cfg.hf_token,
-            )
+            try:
+                t_path = generate_thumbnail(
+                    video["id"],
+                    new_ver,
+                    frames,
+                    meta["thumbnail_headline"],
+                    cfg.thumb_dir,
+                    video_type=video.get("video_type") or insp.get("video_type") or "long",
+                    thumbnail_style="auto",
+                    thumbnail_badge=meta.get("thumbnail_badge") or "",
+                    thumbnail_prompt=meta.get("thumbnail_prompt") or "",
+                    thumbnail_accent=meta.get("thumbnail_accent") or "",
+                    overlay_text=bool(meta.get("thumbnail_overlay_text", True)),
+                    cloudflare_account_id=cfg.cloudflare_account_id,
+                    cloudflare_api_token=cfg.cloudflare_api_token,
+                    hf_token=cfg.hf_token,
+                )
+            except Exception as exc:
+                restored = repo.transition(video["id"], VideoState.WAITING_FOR_THUMBNAIL_APPROVAL)
+                bot.send_message(f"Thumbnail regeneration failed ({exc}); keeping previous version:")
+                send_thumbnail_step(bot, repo, restored)
+                return f"thumb_regen_failed:{video['id']}"
             updated = repo.transition(
                 video["id"],
                 VideoState.WAITING_FOR_THUMBNAIL_APPROVAL,
