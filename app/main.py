@@ -195,6 +195,7 @@ def _run_uploads(
 
             if not video.get("thumbnail_attached"):
                 assert yt_id is not None
+                logger.info("Waiting for YouTube processing completion before setting thumbnail for %s (%s)...", vid, yt_id)
                 set_youtube_thumbnail(token, yt_id, Path(video["thumbnail_path"]))
                 repo.update_fields(vid, thumbnail_attached=1)
 
@@ -225,7 +226,9 @@ def _run_uploads(
                 )
         except Exception as exc:
             logger.error("Upload/schedule failed for %s: %s", vid, exc)
-            target_state = VideoState.RECOVERY_REQUIRED if video.get("youtube_video_id") else VideoState.FAILED
+            latest = repo.get_video(vid) or video
+            has_yt_id = bool(latest.get("youtube_video_id"))
+            target_state = VideoState.RECOVERY_REQUIRED if has_yt_id else VideoState.FAILED
             repo.transition(vid, target_state, last_error=str(exc), retry_count=int(video.get("retry_count") or 0) + 1)
             if bot:
                 bot.send_message(f"Upload failed for {video['filename']} ({target_state.value}): {str(exc)[:250]}")

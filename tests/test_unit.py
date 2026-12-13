@@ -491,3 +491,79 @@ def test_inspector_passes_safe_end_below_duration_to_video_use(tmp_path: Path, m
     end_arg = float(vu_cmd[vu_cmd.index("0") + 1])
     assert 49.0 <= end_arg < 50.2
     assert "--n-frames" in vu_cmd and vu_cmd[vu_cmd.index("--n-frames") + 1] == "12"
+
+
+def test_youtube_thumbnail_waits_for_processing_and_detects_mime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    import time
+    import urllib.request
+    from PIL import Image
+    from app.youtube.thumbnails import ThumbnailUploadError, set_youtube_thumbnail, wait_for_video_processing
+
+    jpg_thumb = tmp_path / "thumb.jpg"
+    png_thumb = tmp_path / "thumb.png"
+    im = Image.new("RGB", (720, 1280), (20, 180, 120))
+    im.save(jpg_thumb, format="JPEG")
+    im.save(png_thumb, format="PNG")
+
+    calls: list[tuple[str, str, str | None]] = []
+    poll_states = iter(["processing", "succeeded"])
+
+    class FakeResp:
+        def __init__(self, payload: dict):
+            self._b = json.dumps(payload).encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._b
+
+    def fake_urlopen(req, timeout=30):
+        method = req.get_method()
+        url = req.full_url
+        ct = req.get_header("Content-type")
+        calls.append((method, url, ct))
+        if "part=processingDetails" in url:
+            st = next(poll_states, "succeeded")
+            return FakeResp({"items": [{"processingDetails": {"processingStatus": st}, "status": {"uploadStatus": "processed"}}]})
+        if "/thumbnails/set" in url:
+            return FakeResp({"items": [{"default": {"url": "https://i9.ytimg.com/vi/abc/default.jpg"}}]})
+        if "part=snippet" in url:
+            return FakeResp({"items": [{"snippet": {"thumbnails": {"default": {"url": "https://i9.ytimg.com/vi/abc/default.jpg"}}}}]})
+        raise AssertionError(f"Unexpected request: {method} {url}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    res_jpg = set_youtube_thumbnail("tok", "vid_1", jpg_thumb, poll_interval=0.01)
+    assert res_jpg["items"]
+    assert [c[0] for c in calls] == ["GET", "GET", "POST", "GET"]
+    assert "part=processingDetails" in calls[0][1] and "part=processingDetails" in calls[1][1]
+    assert "/thumbnails/set" in calls[2][1] and calls[2][2] == "image/jpeg"
+    assert "part=snippet" in calls[3][1]
+
+    calls.clear()
+    poll_states = iter(["succeeded"])
+    res_png = set_youtube_thumbnail("tok", "vid_2", png_thumb, poll_interval=0.01)
+    assert res_png["items"]
+    assert calls[1][2] == "image/png"
+
+    # Reject empty / >2MB payloads cleanly and surface failed processing early
+    bad_empty = tmp_path / "empty.jpg"
+    bad_empty.write_bytes(b"xx")
+    with pytest.raises(ThumbnailUploadError):
+        set_youtube_thumbnail("tok", "vid_3", bad_empty)
+
+    def fail_proc_urlopen(req, timeout=30):
+        return FakeResp({"items": [{"processingDetails": {"processingStatus": "failed"}, "status": {"uploadStatus": "failed"}}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fail_proc_urlopen)
+    with pytest.raises(ThumbnailUploadError):
+        wait_for_video_processing("tok", "vid_fail", timeout_seconds=5.0, poll_interval=0.01)
