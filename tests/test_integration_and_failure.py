@@ -17,12 +17,12 @@ from app.telegram.approvals import handle_telegram_update
 from app.telegram.bot import TelegramBot
 
 
-def make_test_video(path: Path) -> None:
+def make_test_video(path: Path, freq: int = 440) -> None:
     subprocess.run(
         [
             "ffmpeg", "-y",
             "-f", "lavfi", "-i", "testsrc=duration=3:size=720x1280:rate=24",
-            "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-f", "lavfi", "-i", f"sine=frequency={freq}:duration=3",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
             str(path),
         ],
@@ -276,16 +276,23 @@ def test_startup_recovery_preserves_generating_metadata_and_rescans_discovered(t
     repo.transition("v_meta", VideoState.INSPECTING)
     repo.transition("v_meta", VideoState.GENERATING_METADATA)
 
-    # 2. Video interrupted mid-INSPECTING recovers to DISCOVERED and is picked up by scan_raw_folder
+    rec_meta = run_startup_recovery(repo)
+    assert "v_meta" not in rec_meta
+    assert repo.get_video("v_meta")["state"] == VideoState.GENERATING_METADATA.value
+
+    # 2. Once v_meta moves past review (APPROVED), interrupted mid-INSPECTING recovers to DISCOVERED and rescans
+    repo.transition("v_meta", VideoState.GENERATING_THUMBNAIL)
+    repo.transition("v_meta", VideoState.WAITING_FOR_THUMBNAIL_APPROVAL)
+    repo.transition("v_meta", VideoState.WAITING_FOR_VIDEO_APPROVAL)
+    repo.transition("v_meta", VideoState.APPROVED, video_approved=1)
+
     vid_insp = cfg.raw_dir / "interrupted_inspect.mp4"
-    make_test_video(vid_insp)
+    make_test_video(vid_insp, freq=660)
     repo.create_video("v_insp", str(vid_insp), vid_insp.name, vid_insp.stat().st_size, 1, "h_insp")
     repo.transition("v_insp", VideoState.WAITING_FOR_FILE_STABILITY)
     repo.transition("v_insp", VideoState.INSPECTING)
 
     recovered = run_startup_recovery(repo)
-    assert "v_meta" not in recovered
-    assert repo.get_video("v_meta")["state"] == VideoState.GENERATING_METADATA.value
     assert "v_insp" in recovered
     assert repo.get_video("v_insp")["state"] == VideoState.DISCOVERED.value
 
@@ -433,3 +440,63 @@ def test_wait_for_pending_videos_completes_full_approval_and_upload_loop(
     assert not raw_vid.exists()
     assert Path(rec["archived_path"]).parent == cfg.scheduled_dir
     assert Path(rec["archived_path"]).exists()
+
+
+def test_sequential_queue_processes_one_video_until_approved_and_clears_orphans(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Thumbs"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+    logger = setup_logging(cfg.logs_dir)
+
+    v1 = cfg.raw_dir / "01_first.mp4"
+    v2 = cfg.raw_dir / "02_second.mp4"
+    make_test_video(v1, freq=440)
+    make_test_video(v2, freq=880)
+
+    # First scan only picks up 1 video (v1), holding v2 back
+    d1 = scan_raw_folder(cfg, repo, stability_seconds=0.05)
+    assert len(d1) == 1 and d1[0]["filename"] == "01_first.mp4"
+    ready1 = process_inspections(cfg, repo, logger)
+    assert len(ready1) == 1
+    assert repo.get_by_path(str(v2)) is None
+
+    # Subsequent scan while v1 is active does NOT start v2
+    assert scan_raw_folder(cfg, repo, stability_seconds=0.05) == []
+
+    # Approve v1 cleanly through Step 1 -> Step 2 -> Step 2b (APPROVED + moved to ACCEPTED_DIR)
+    bot = TelegramBot("tok", "12345")
+    bot.send_photo = MagicMock(return_value={"message_id": 1})
+    bot.send_message = MagicMock(return_value={"message_id": 2})
+    bot.answer_callback = MagicMock()
+    bot.clear_buttons = MagicMock()
+    submit_metadata_for_video(
+        cfg,
+        repo,
+        d1[0]["id"],
+        {"title": "First Short", "description": "Valid description with enough details here.", "tags": ["test"], "category_id": "22", "language": "en"},
+        send_telegram=False,
+    )
+    handle_telegram_update({"callback_query": {"id": "q1", "data": f"thumb_approve:{d1[0]['id']}:v1", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg)
+    handle_telegram_update({"callback_query": {"id": "q2", "data": f"video_approve:{d1[0]['id']}", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg)
+    handle_telegram_update({"callback_query": {"id": "q3", "data": f"publish_mode:{d1[0]['id']}:public", "message": {"chat": {"id": "12345"}}}}, bot, repo, cfg)
+    assert repo.get_video(d1[0]["id"])["state"] == VideoState.APPROVED.value
+
+    # Now v2 automatically starts on the next scan!
+    d2 = scan_raw_folder(cfg, repo, stability_seconds=0.05)
+    assert len(d2) == 1 and d2[0]["filename"] == "02_second.mp4"
+
+    # Orphaned active review (missing file) clears automatically instead of blocking queue
+    v2.unlink()
+    v3 = cfg.raw_dir / "03_third.mp4"
+    make_test_video(v3, freq=1320)
+    d3 = scan_raw_folder(cfg, repo, stability_seconds=0.05)
+    assert repo.get_video(d2[0]["id"])["state"] == VideoState.FAILED.value
+    assert len(d3) == 1 and d3[0]["filename"] == "03_third.mp4"

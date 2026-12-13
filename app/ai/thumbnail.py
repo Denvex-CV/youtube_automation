@@ -122,11 +122,31 @@ def generate_ai_background(
 
     # 1. Cloudflare Workers AI (free 10k Neurons/day, no credit card)
     if cloudflare_account_id and cloudflare_api_token:
-        for cf_model in ("@cf/black-forest-labs/flux-1-schnell", "@cf/stabilityai/stable-diffusion-xl-base-1.0"):
+        cf_attempts: list[tuple[str, dict[str, object]]] = [
+            (
+                "@cf/leonardo/phoenix-1.0",
+                {
+                    "prompt": prompt,
+                    "negative_prompt": "text, watermark, subtitle, logo, blurry, distorted",
+                    "width": width,
+                    "height": height,
+                    "num_steps": 20,
+                },
+            ),
+            (
+                "@cf/black-forest-labs/flux-1-schnell",
+                {"prompt": prompt, "steps": 6},
+            ),
+            (
+                "@cf/leonardo/lucid-origin",
+                {"prompt": prompt, "width": width, "height": height, "steps": 20},
+            ),
+        ]
+        for cf_model, body in cf_attempts:
             url = f"https://api.cloudflare.com/client/v4/accounts/{cloudflare_account_id}/ai/run/{cf_model}"
             req = urllib.request.Request(
                 url,
-                data=json.dumps({"prompt": prompt, "width": width, "height": height}).encode("utf-8"),
+                data=json.dumps(body).encode("utf-8"),
                 headers={"Authorization": f"Bearer {cloudflare_api_token}", "Content-Type": "application/json"},
                 method="POST",
             )
@@ -146,12 +166,13 @@ def generate_ai_background(
             except Exception:
                 continue
 
-    # 2. Hugging Face Free Inference API (optional free HF_TOKEN)
+    # 2. Hugging Face Inference Providers (optional HF_TOKEN with credits)
     if hf_token:
-        url = "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell"
+        url = "https://router.huggingface.co/fal-ai/fal-ai/flux/schnell"
+        img_size = "portrait_16_9" if height > width else "landscape_16_9"
         req = urllib.request.Request(
             url,
-            data=json.dumps({"inputs": prompt, "parameters": {"width": width, "height": height}}).encode("utf-8"),
+            data=json.dumps({"prompt": prompt, "image_size": img_size}).encode("utf-8"),
             headers={"Authorization": f"Bearer {hf_token}", "Content-Type": "application/json"},
             method="POST",
         )

@@ -45,6 +45,7 @@ A local Windows-based YouTube publishing pipeline with SQLite state persistence,
 ## Feature Overview
 
 - **Video Processing (`app/scanner/`, `app/video/`):**
+  - Processes videos strictly **one at a time** (waiting until the current video is approved or denied before starting the next file in `RAW_DIR`).
   - Monitors the configured raw videos directory for `.mp4`, `.mov`, `.mkv`, `.webm`, and `.avi` files.
   - Waits for file size and modification time stability (`STABILITY_SECONDS`) before processing.
   - Validates video streams, dimensions, and duration via `ffprobe`.

@@ -19,7 +19,7 @@ from app.database.models import VideoState
 from app.database.repository import Repository
 from app.recovery.recovery_manager import run_startup_recovery
 from app.scanner.validator import compute_sha256
-from app.scanner.watcher import scan_raw_folder
+from app.scanner.watcher import ACTIVE_REVIEW_STATES, scan_raw_folder
 from app.storage.file_manager import safe_move_file
 from app.telegram.approvals import handle_telegram_update, send_thumbnail_step
 from app.telegram.bot import TelegramBot
@@ -46,8 +46,21 @@ def setup_logging(logs_dir: Path) -> logging.Logger:
 
 
 def process_inspections(cfg: AppConfig, repo: Repository, logger: logging.Logger) -> list[dict[str, Any]]:
+    already_waiting = repo.list_videos(
+        [
+            VideoState.GENERATING_METADATA,
+            VideoState.GENERATING_THUMBNAIL,
+            VideoState.WAITING_FOR_THUMBNAIL_APPROVAL,
+            VideoState.WAITING_FOR_VIDEO_APPROVAL,
+            VideoState.WAITING_FOR_CUSTOM_SCHEDULE,
+            VideoState.WAITING_FOR_VISIBILITY,
+        ]
+    )
+    if already_waiting:
+        return []
+
     ready_for_meta: list[dict[str, Any]] = []
-    for video in repo.list_videos([VideoState.INSPECTING]):
+    for video in repo.list_videos([VideoState.INSPECTING])[:1]:
         vid = video["id"]
         try:
             probe = json.loads(video["probe_json"])
@@ -569,7 +582,15 @@ def main() -> int:
                 f"| thumb={tsize[0]}x{tsize[1]} ({aspect}) | filmstrip={insp.get('filmstrip_path')}"
             )
         if not waiting_meta and not ready:
-            print("No videos awaiting metadata.")
+            active_reviews = repo.list_videos(ACTIVE_REVIEW_STATES)
+            if active_reviews:
+                cur = active_reviews[0]
+                print(
+                    f"ACTIVE_REVIEW {cur['id']} | {cur['filename']} | {cur['state']} "
+                    f"(waiting for Telegram approval/denial before queuing next video)"
+                )
+            else:
+                print("No videos awaiting metadata.")
         return 0
 
     if args.cmd == "submit-metadata":

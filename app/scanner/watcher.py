@@ -15,16 +15,55 @@ from app.scanner.validator import (
 )
 
 
+ACTIVE_REVIEW_STATES: list[VideoState] = [
+    VideoState.DISCOVERED,
+    VideoState.WAITING_FOR_FILE_STABILITY,
+    VideoState.INSPECTING,
+    VideoState.GENERATING_METADATA,
+    VideoState.GENERATING_THUMBNAIL,
+    VideoState.WAITING_FOR_THUMBNAIL_APPROVAL,
+    VideoState.WAITING_FOR_VIDEO_APPROVAL,
+    VideoState.WAITING_FOR_CUSTOM_SCHEDULE,
+    VideoState.WAITING_FOR_VISIBILITY,
+]
+
+
+def _clear_orphaned_reviews(repo: Repository) -> list[dict]:
+    """Expires active-review records whose source file was manually deleted so queue cannot deadlock."""
+    still_active: list[dict] = []
+    for rec in repo.list_videos(ACTIVE_REVIEW_STATES):
+        if Path(rec["original_path"]).exists():
+            still_active.append(rec)
+        else:
+            repo.release_schedule_slot(rec["id"])
+            repo.transition(
+                rec["id"],
+                VideoState.FAILED,
+                last_error="Source video file missing; cleared active queue slot",
+            )
+    return still_active
+
+
 def scan_raw_folder(cfg: AppConfig, repo: Repository, stability_seconds: float | None = None) -> list[dict]:
-    """Discovers, validates, and deduplicates videos in RAW_DIR."""
+    """Discovers at most ONE new video in RAW_DIR when no video is currently awaiting approval."""
     cfg.ensure_dirs()
+    still_active = _clear_orphaned_reviews(repo)
+    # Any video beyond DISCOVERED blocks starting another; DISCOVERED itself resumes here
+    blocking = [r for r in still_active if r["state"] != VideoState.DISCOVERED.value]
+    if blocking:
+        return []
+
     wait_sec = cfg.stability_seconds if stability_seconds is None else stability_seconds
     discovered: list[dict] = []
 
-    candidates = sorted(
-        p for p in cfg.raw_dir.iterdir()
-        if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS and is_safe_child_path(cfg.raw_dir, p)
-    )
+    resumable = [Path(r["original_path"]) for r in still_active if r["state"] == VideoState.DISCOVERED.value]
+    if resumable:
+        candidates = [p for p in resumable if p.is_file() and is_safe_child_path(cfg.raw_dir, p)][:1]
+    else:
+        candidates = sorted(
+            p for p in cfg.raw_dir.iterdir()
+            if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS and is_safe_child_path(cfg.raw_dir, p)
+        )
 
     for path in candidates:
         existing_path = repo.get_by_path(str(path))
@@ -79,6 +118,8 @@ def scan_raw_folder(cfg: AppConfig, repo: Repository, stability_seconds: float |
                 },
             )
             discovered.append(rec)
+            # One video at a time: stop until this video gets approved/denied
+            break
         except Exception as exc:
             repo.transition(vid, VideoState.FAILED, last_error=f"Validation failed: {exc}")
 

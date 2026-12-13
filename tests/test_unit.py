@@ -405,3 +405,89 @@ def test_short_and_long_thumbnail_formats_styles_and_letterbox_trim(tmp_path: Pa
     validate_thumbnail(out_custom, video_type="long")
     with Image.open(out_custom) as lim:
         assert lim.size == (1280, 720)
+
+
+def test_cloudflare_ai_background_schema_and_flux_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+    from app.ai.thumbnail import generate_ai_background
+
+    seen_calls: list[tuple[str, dict]] = []
+    png_buf = io.BytesIO()
+    Image.new("RGB", (64, 64), (10, 120, 90)).save(png_buf, format="PNG")
+    fake_bytes = png_buf.getvalue()
+
+    class FakeResp:
+        def __init__(self, payload_bytes: bytes, ct: str):
+            self._b = payload_bytes
+            self.headers = {"Content-Type": ct}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return self._b
+
+    def fake_urlopen(req, timeout=45):
+        body = json.loads(req.data.decode("utf-8"))
+        seen_calls.append((req.full_url, body))
+        if "phoenix-1.0" in req.full_url:
+            raise urllib.error.URLError("simulated timeout on primary")
+        import base64
+        return FakeResp(json.dumps({"result": {"image": base64.b64encode(fake_bytes).decode()}}).encode(), "application/json")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    out = generate_ai_background(
+        "glowing emerald cyber mask",
+        720,
+        1280,
+        tmp_path / "bg.png",
+        cloudflare_account_id="acct123",
+        cloudflare_api_token="tok123",
+    )
+    assert out and out.exists()
+    assert "phoenix-1.0" in seen_calls[0][0]
+    assert seen_calls[0][1]["width"] == 720 and seen_calls[0][1]["height"] == 1280
+    assert "flux-1-schnell" in seen_calls[1][0]
+    assert "width" not in seen_calls[1][1] and seen_calls[1][1]["steps"] == 6
+
+
+def test_inspector_passes_safe_end_below_duration_to_video_use(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import subprocess
+    from app.config import load_config
+    from app.video.inspector import inspect_video
+
+    vu_dir = tmp_path / "vu"
+    helpers = vu_dir / "helpers"
+    helpers.mkdir(parents=True)
+    (helpers / "timeline_view.py").write_text("# stub", encoding="utf-8")
+    monkeypatch.setenv("VIDEO_USE_DIR", str(vu_dir))
+    cfg = load_config(tmp_path)
+
+    captured_cmds: list[list[str]] = []
+
+    class FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        captured_cmds.append([str(x) for x in cmd])
+        if "-o" in cmd:
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"png")
+        else:
+            Path(cmd[-1]).write_bytes(b"jpg")
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    insp = inspect_video(tmp_path / "v.mp4", {"duration": 50.2, "width": 1080, "height": 1920}, cfg, tmp_path / "work")
+    assert insp["used_video_use"] is True
+    vu_cmd = captured_cmds[0]
+    end_arg = float(vu_cmd[vu_cmd.index("0") + 1])
+    assert 49.0 <= end_arg < 50.2
+    assert "--n-frames" in vu_cmd and vu_cmd[vu_cmd.index("--n-frames") + 1] == "12"

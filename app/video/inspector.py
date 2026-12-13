@@ -20,11 +20,12 @@ def inspect_video(video_path: Path, probe: dict[str, Any], cfg: AppConfig, work_
     timeline_script = cfg.video_use_dir / "helpers" / "timeline_view.py"
 
     if timeline_script.exists():
+        safe_end = max(0.1, duration - min(0.5, duration * 0.05))
         res = subprocess.run(
-            [sys.executable, str(timeline_script), str(video_path), "0", f"{duration:.2f}", "-o", str(filmstrip_path)],
+            [sys.executable, str(timeline_script), str(video_path), "0", f"{safe_end:.2f}", "--n-frames", "12", "-o", str(filmstrip_path)],
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=90,
         )
         if res.returncode == 0 and filmstrip_path.exists():
             used_video_use = True
