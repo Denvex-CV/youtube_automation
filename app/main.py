@@ -409,20 +409,39 @@ def run_engine_loop(
         mode_name,
         cfg.raw_dir,
     )
-    deadline = (time.monotonic() + timeout_seconds) if (wait_until_idle and timeout_seconds > 0) else None
+    last_activity_ts = time.monotonic()
+    timed_out = False
     try:
         while not stop_event.is_set():
-            if wait_until_idle:
-                pending = repo.list_videos(WAITABLE_STATES)
-                if not pending and not upload_active.is_set():
-                    logger.info("All pending videos finished.")
-                    break
-                if deadline is not None and time.monotonic() >= deadline:
-                    logger.info("Wait timeout reached with %d video(s) still pending.", len(pending))
+            pending = repo.list_videos(WAITABLE_STATES)
+            if wait_until_idle and not pending and not upload_active.is_set():
+                logger.info("All pending videos finished.")
+                print("ALL_PENDING_COMPLETED")
+                break
+            if upload_active.is_set():
+                last_activity_ts = time.monotonic()
+            elif timeout_seconds > 0 and (time.monotonic() - last_activity_ts) >= timeout_seconds:
+                if wait_until_idle or pending:
+                    timed_out = True
+                    minutes = int(timeout_seconds // 60)
+                    dur_label = f"{minutes} minute(s)" if timeout_seconds >= 60 else f"{int(timeout_seconds)} second(s)"
+                    logger.info("Telegram inactivity timeout reached (%s) with %d pending video(s).", dur_label, len(pending))
+                    try:
+                        bot.send_message(
+                            f"Safety stop: No Telegram reply received for {dur_label}. "
+                            f"Stopping wait process — {len(pending)} pending video(s) remain saved."
+                        )
+                    except Exception:
+                        pass
+                    print(f"WAIT_TIMED_OUT: Stopped after {timeout_seconds:.0f}s of Telegram inactivity ({len(pending)} pending saved).")
                     break
             try:
                 if bridge is not None and bridge.is_alive():
-                    updates = bridge.drain_updates(wait_seconds=0.5)
+                    wait_slice = 0.5
+                    if timeout_seconds > 0:
+                        rem = max(0.05, timeout_seconds - (time.monotonic() - last_activity_ts))
+                        wait_slice = min(0.5, rem)
+                    updates = bridge.drain_updates(wait_seconds=wait_slice)
                 else:
                     if bridge is not None:
                         logger.warning("C# TelegramFastPoller exited; switching to Python keep-alive polling.")
@@ -430,8 +449,13 @@ def run_engine_loop(
                         bridge = None
                         bot.bridge = None
                     poll_t = 5 if wait_until_idle else 20
+                    if timeout_seconds > 0:
+                        rem = max(0.0, timeout_seconds - (time.monotonic() - last_activity_ts))
+                        poll_t = min(poll_t, max(0, int(rem)))
                     updates = bot.get_updates(offset=offset, timeout=poll_t)
 
+                if updates:
+                    last_activity_ts = time.monotonic()
                 for u in updates:
                     offset = max(offset, int(u["update_id"]) + 1)
                     with ext_slots_lock:
@@ -444,7 +468,7 @@ def run_engine_loop(
                     offset_file.write_text(str(offset), encoding="utf-8")
             except Exception as exc:
                 logger.error("Telegram loop error: %s", exc)
-                stop_event.wait(1.5)
+                stop_event.wait(min(1.5, timeout_seconds) if timeout_seconds > 0 else 1.5)
     finally:
         stop_event.set()
         upload_wake.set()
@@ -454,7 +478,7 @@ def run_engine_loop(
         if bridge is not None:
             bridge.close()
         bot.close()
-    logger.info("Engine loop stopped cleanly.")
+    logger.info("Engine loop stopped cleanly%s.", " (inactivity timeout)" if timed_out else "")
     return 0
 
 
@@ -462,9 +486,10 @@ def wait_for_pending_videos(
     cfg: AppConfig,
     repo: Repository,
     logger: logging.Logger,
-    timeout_seconds: float = 3600.0,
+    timeout_seconds: float | None = None,
 ) -> int:
-    """Waits until all pending approval/upload videos complete (using active run or own C# FastPoller)."""
+    """Waits until pending approval/upload videos complete or Telegram is inactive for timeout_seconds."""
+    eff_timeout = cfg.telegram_idle_timeout_seconds if timeout_seconds is None else timeout_seconds
     pending = repo.list_videos(WAITABLE_STATES)
     if not pending:
         logger.info("No pending videos awaiting approval or upload.")
@@ -478,37 +503,55 @@ def wait_for_pending_videos(
                 logger,
                 enable_scanner=False,
                 wait_until_idle=True,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=eff_timeout,
             )
 
         logger.info("Another engine instance holds the Telegram poller lock; monitoring DB until pending videos complete...")
-        deadline = (time.monotonic() + timeout_seconds) if timeout_seconds > 0 else None
+        last_activity_ts = time.monotonic()
+        prev_snap = [
+            (v["id"], v["state"], v.get("thumbnail_version"), v.get("scheduled_at_iso"), v.get("publish_mode"))
+            for v in pending
+        ]
         while True:
             remaining = repo.list_videos(WAITABLE_STATES)
             if not remaining:
                 logger.info("All pending videos completed by active engine instance.")
+                print("ALL_PENDING_COMPLETED")
                 return 0
-            if deadline is not None and time.monotonic() >= deadline:
-                logger.info("Wait timeout reached with %d video(s) still pending.", len(remaining))
+            cur_snap = [
+                (v["id"], v["state"], v.get("thumbnail_version"), v.get("scheduled_at_iso"), v.get("publish_mode"))
+                for v in remaining
+            ]
+            uploading_now = any(
+                v["state"] in {VideoState.UPLOADING.value, VideoState.UPLOAD_PROCESSING.value, VideoState.SETTING_THUMBNAIL.value}
+                for v in remaining
+            )
+            if cur_snap != prev_snap or uploading_now:
+                prev_snap = cur_snap
+                last_activity_ts = time.monotonic()
+            elif eff_timeout > 0 and (time.monotonic() - last_activity_ts) >= eff_timeout:
+                logger.info("Inactivity wait timeout reached (%.0fs) with %d video(s) still pending.", eff_timeout, len(remaining))
+                print(f"WAIT_TIMED_OUT: Stopped after {eff_timeout:.0f}s of Telegram inactivity ({len(remaining)} pending saved).")
                 return 0
-            time.sleep(0.5)
+            time.sleep(min(0.5, eff_timeout) if eff_timeout > 0 else 0.5)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(prog="yt-automation", description="Local YouTube Automation Engine")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("scan")
-    sub.add_parser("run")
+    p_run = sub.add_parser("run")
+    p_run.add_argument("--idle-timeout", type=float, default=0.0, help="Optional inactivity stop seconds when pending approvals receive no Telegram reply (0 = unlimited)")
     sub.add_parser("status")
     sub.add_parser("failed")
     sub.add_parser("upload-approved")
 
     p_poll = sub.add_parser("poll-telegram")
-    p_poll.add_argument("--wait", action="store_true", help="Stay active until pending approvals/uploads finish")
-    p_poll.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds when --wait is set (0 = unlimited)")
+    p_poll.add_argument("--wait", action="store_true", help="Stay active until pending approvals/uploads finish or Telegram is inactive")
+    p_poll.add_argument("--timeout", type=float, default=None, help="Inactivity stop seconds when --wait is set (defaults to TELEGRAM_IDLE_TIMEOUT_SECONDS, 1800s / 30 min; 0 = unlimited)")
 
     p_wait = sub.add_parser("wait-pending")
-    p_wait.add_argument("--timeout", type=float, default=3600.0, help="Max wait seconds (0 = unlimited)")
+    p_wait.add_argument("--timeout", type=float, default=None, help="Inactivity stop seconds (defaults to TELEGRAM_IDLE_TIMEOUT_SECONDS, 1800s / 30 min; 0 = unlimited)")
 
     p_meta = sub.add_parser("submit-metadata")
     p_meta.add_argument("video_id")
@@ -649,7 +692,14 @@ def main() -> int:
             if not has_lock:
                 logger.error("Another app.main run instance is already polling Telegram.")
                 return 1
-            return run_engine_loop(cfg, repo, logger, enable_scanner=True, wait_until_idle=False)
+            return run_engine_loop(
+                cfg,
+                repo,
+                logger,
+                enable_scanner=True,
+                wait_until_idle=False,
+                timeout_seconds=args.idle_timeout,
+            )
 
     return 0
 

@@ -43,6 +43,7 @@ class AppConfig:
     hf_token: str = ""
     cloudflare_account_id: str = ""
     cloudflare_api_token: str = ""
+    telegram_idle_timeout_seconds: float = 1800.0
 
     def ensure_dirs(self) -> None:
         for d in (
@@ -121,4 +122,5 @@ def load_config(root_dir: Path | None = None) -> AppConfig:
         hf_token=os.environ.get("HF_TOKEN", "").strip(),
         cloudflare_account_id=os.environ.get("CLOUDFLARE_ACCOUNT_ID", "").strip(),
         cloudflare_api_token=os.environ.get("CLOUDFLARE_API_TOKEN", "").strip(),
+        telegram_idle_timeout_seconds=float(os.environ.get("TELEGRAM_IDLE_TIMEOUT_SECONDS", "1800")),
     )

@@ -167,6 +167,7 @@ All configuration is loaded from `.env` via [app/config.py](app/config.py). See 
 | `TIMEZONE` | IANA timezone for scheduling | Optional (default: `Asia/Kolkata`) | `Asia/Kolkata` | No |
 | `POST_TIME` | Default daily publish time (24h `HH:MM`) | Optional (default: `21:00`) | `21:00` | No |
 | `STABILITY_SECONDS` | Wait time for file size/mtime stability | Optional (default: `5`) | `5` | No |
+| `TELEGRAM_IDLE_TIMEOUT_SECONDS` | Safety stop idle limit when Telegram receives no reply (seconds) | Optional (default: `1800`) | `1800` | No |
 | `VIDEO_USE_DIR` | Optional path to `video-use` skill (`helpers/timeline_view.py`) | Optional (defaults to `./video-use`) | `D:\skills\video-use` | No |
 | `CLOUDFLARE_ACCOUNT_ID` | Optional Cloudflare Workers AI account ID (free tier, no credit card) | Optional | `your-account-id` | **Yes** |
 | `CLOUDFLARE_API_TOKEN` | Optional Cloudflare Workers AI token for AI thumbnail backgrounds | Optional | `cf-token...` | **Yes** |
@@ -198,8 +199,8 @@ Run all commands from the repository root using `.venv\Scripts\python.exe`:
 # Process any queued Telegram callbacks once without blocking
 .\.venv\Scripts\python.exe -m app.main poll-telegram
 
-# Stay active listening on Telegram & uploading until all pending videos finish (up to 3600s)
-.\.venv\Scripts\python.exe -m app.main poll-telegram --wait --timeout 3600
+# Stay active listening on Telegram & uploading until all pending videos finish (stops after 1800s / 30 min of Telegram inactivity)
+.\.venv\Scripts\python.exe -m app.main poll-telegram --wait --timeout 1800
 
 # Upload and schedule all videos in APPROVED / SETTING_THUMBNAIL states
 .\.venv\Scripts\python.exe -m app.main upload-approved

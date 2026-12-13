@@ -500,3 +500,128 @@ def test_sequential_queue_processes_one_video_until_approved_and_clears_orphans(
     d3 = scan_raw_folder(cfg, repo, stability_seconds=0.05)
     assert repo.get_video(d2[0]["id"])["state"] == VideoState.FAILED.value
     assert len(d3) == 1 and d3[0]["filename"] == "03_third.mp4"
+
+
+def _seed_inactivity_test_video(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, video_id: str
+) -> tuple[object, Repository, object]:
+    monkeypatch.setenv("RAW_DIR", str(tmp_path / "RAW"))
+    monkeypatch.setenv("THUMB_DIR", str(tmp_path / "Thumbs"))
+    monkeypatch.setenv("SCHEDULED_DIR", str(tmp_path / "Scheduled"))
+    monkeypatch.setenv("DENIED_DIR", str(tmp_path / "Denied"))
+    monkeypatch.setenv("ACCEPTED_DIR", str(tmp_path / "Accepted"))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "tok")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "12345")
+    monkeypatch.setenv("YT_CLIENT_ID", "cid")
+    monkeypatch.setenv("YT_CLIENT_SECRET", "csec")
+
+    cfg = load_config(tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.db_path)
+    logger = setup_logging(cfg.logs_dir)
+
+    from app.scanner.validator import compute_sha256
+
+    raw_vid = cfg.raw_dir / f"{video_id}.mp4"
+    raw_vid.write_bytes(b"video-bytes-" + video_id.encode("ascii"))
+    thumb = cfg.thumb_dir / f"{video_id}_v1.jpg"
+    thumb.write_bytes(b"thumb-bytes")
+    repo.create_video(video_id, str(raw_vid), raw_vid.name, raw_vid.stat().st_size, 1, compute_sha256(raw_vid))
+    repo.transition(video_id, VideoState.WAITING_FOR_FILE_STABILITY)
+    repo.transition(video_id, VideoState.INSPECTING)
+    repo.transition(video_id, VideoState.GENERATING_METADATA)
+    repo.transition(
+        video_id,
+        VideoState.GENERATING_THUMBNAIL,
+        metadata_json={"title": "Idle Safety Video", "description": "Desc", "tags": ["t"], "category_id": "22", "language": "en"},
+    )
+    repo.transition(video_id, VideoState.WAITING_FOR_THUMBNAIL_APPROVAL, thumbnail_path=str(thumb), thumbnail_version=1)
+    return cfg, repo, logger
+
+
+def test_telegram_idle_timeout_config_default_and_safety_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json
+    import sys
+    import app.main as app_main
+
+    monkeypatch.delenv("TELEGRAM_IDLE_TIMEOUT_SECONDS", raising=False)
+    assert load_config(tmp_path).telegram_idle_timeout_seconds == 1800.0
+    monkeypatch.setenv("TELEGRAM_IDLE_TIMEOUT_SECONDS", "900")
+    assert load_config(tmp_path).telegram_idle_timeout_seconds == 900.0
+
+    cfg, repo, logger = _seed_inactivity_test_video(tmp_path, monkeypatch, "v_idle")
+    rpc_log = tmp_path / "rpcs.jsonl"
+    stub = tmp_path / "idle_bridge.py"
+    stub.write_text(
+        "import json, pathlib, sys\n"
+        f"log_path = pathlib.Path({str(rpc_log)!r})\n"
+        "print(json.dumps({'type':'ready','bot':'idle_test'}), flush=True)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    with log_path.open('a', encoding='utf-8') as f:\n"
+        "        f.write(line)\n"
+        "    if msg.get('method') == 'quit': break\n"
+        "    print(json.dumps({'type':'rpc','id':msg['id'],'ok':True,'result':{'message_id':88}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app_main, "find_or_build_poller", lambda _root, _log=None: [sys.executable, str(stub)])
+    capsys.readouterr()
+
+    rc = app_main.wait_for_pending_videos(cfg, repo, logger, timeout_seconds=0.35)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "WAIT_TIMED_OUT" in out
+    assert repo.get_video("v_idle")["state"] == VideoState.WAITING_FOR_THUMBNAIL_APPROVAL.value
+    rpcs = [json.loads(line) for line in rpc_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(
+        r.get("method") == "call_json"
+        and r.get("api_method") == "sendMessage"
+        and "Safety stop: No Telegram reply received" in json.dumps(r)
+        for r in rpcs
+    )
+    with app_main.acquire_poller_lock(cfg.data_dir / "poller.lock") as got_lock:
+        assert got_lock is True
+
+
+def test_telegram_activity_resets_inactivity_timer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sys
+    import app.main as app_main
+
+    cfg, repo, logger = _seed_inactivity_test_video(tmp_path, monkeypatch, "v_reset")
+    stub = tmp_path / "active_bridge.py"
+    stub.write_text(
+        "import json, sys, threading, time\n"
+        "print(json.dumps({'type':'ready','bot':'reset_test'}), flush=True)\n"
+        "def emit_clicks():\n"
+        "    for uid, data in [(1, 'thumb_approve:v_reset:v1'), (2, 'video_approve:v_reset'), (3, 'publish_mode:v_reset:public')]:\n"
+        "        time.sleep(0.3)\n"
+        "        print(json.dumps({'type':'update','update':{'update_id':uid,'_pre_answered':True,'callback_query':{'id':f'cb{uid}','data':data,'message':{'chat':{'id':'12345'}}}}}), flush=True)\n"
+        "threading.Thread(target=emit_clicks, daemon=True).start()\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg.get('method') == 'quit': break\n"
+        "    print(json.dumps({'type':'rpc','id':msg['id'],'ok':True,'result':{'message_id':89}}), flush=True)\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(app_main, "find_or_build_poller", lambda _root, _log=None: [sys.executable, str(stub)])
+    monkeypatch.setattr(app_main, "get_access_token", lambda *a, **kw: "fake-acc")
+    monkeypatch.setattr(app_main, "list_scheduled_slots_on_youtube", lambda *a, **kw: set())
+    monkeypatch.setattr(app_main, "resumable_upload", lambda *a, **kw: "yt_reset_77")
+    monkeypatch.setattr(app_main, "set_youtube_thumbnail", lambda *a, **kw: None)
+    capsys.readouterr()
+
+    # 3 clicks spaced 0.30s apart take ~0.90s total (> 0.65s limit), so only timer resets allow completion
+    rc = app_main.wait_for_pending_videos(cfg, repo, logger, timeout_seconds=0.65)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "WAIT_TIMED_OUT" not in out
+    assert "ALL_PENDING_COMPLETED" in out
+    rec = repo.get_video("v_reset")
+    assert rec["state"] == VideoState.SCHEDULED.value
+    assert rec["youtube_video_id"] == "yt_reset_77"
